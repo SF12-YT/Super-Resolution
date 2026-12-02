@@ -50,7 +50,7 @@ internal object TiledMultiFrameSr {
         val useGather = mode == ReconstructionMode.ADAPTIVE_GATHER
         val gpu: Gles31SplatBackend? = null
         val backendName = if (useGather) {
-            "CPU · output-centric adaptive gather"
+            "CPU · tile-motion gather + 2-pass back-projection"
         } else {
             "CPU · original bilinear scatter baseline"
         }
