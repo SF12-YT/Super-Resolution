@@ -1,0 +1,385 @@
+
+package com.sf12.superresolution
+
+import android.content.ContentResolver
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.BitmapRegionDecoder
+import android.graphics.Matrix
+import android.graphics.Rect
+import android.net.Uri
+import android.os.ParcelFileDescriptor
+import java.io.BufferedOutputStream
+import java.io.Closeable
+import java.io.DataOutputStream
+import java.io.OutputStream
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.util.zip.CRC32
+import java.util.zip.Deflater
+import java.util.zip.DeflaterOutputStream
+import kotlin.math.*
+
+internal data class SrFrame(
+    val uri: Uri, val rawWidth: Int, val rawHeight: Int, val orientation: Int,
+    val width: Int, val height: Int, val thumbnail: Bitmap
+)
+internal data class SrShift(val dx: Float, val dy: Float, val score: Float, val accepted: Boolean)
+internal data class SrSummary(val width: Int, val height: Int, val accepted: Int, val total: Int, val reference: Int, val shifts: List<SrShift>, val backend: String)
+
+internal object TiledMultiFrameSr {
+    private const val BAND_HEIGHT = 48
+
+    fun run(resolver: ContentResolver, frames: List<SrFrame>, scale: Int, output: OutputStream, progress: (String) -> Unit): SrSummary {
+        require(frames.size in 2..50) { "Select between 2 and 50 photographs." }
+        require(scale == 2 || scale == 3) { "Choose 2x or 3x output." }
+        val w = frames[0].width
+        val h = frames[0].height
+        require(frames.all { it.width == w && it.height == h }) { "All photographs must have matching dimensions and orientation." }
+        val ow = Math.multiplyExact(w, scale)
+        val oh = Math.multiplyExact(h, scale)
+
+        progress("Finding the sharpest reference and aligning the burst…")
+        val alignments = analyse(resolver, frames)
+        val accepted = alignments.indices.filter { alignments[it].accepted }
+        require(accepted.size >= 2) { "Only ${accepted.size} frames aligned reliably. Try a steadier burst." }
+
+        val gpuCandidate = Gles31SplatBackend.createOrNull()
+        val gpu = if (gpuCandidate != null && gpuCandidate.canHandleBand(ow, min(BAND_HEIGHT, oh))) gpuCandidate else {
+            runCatching { gpuCandidate?.close() }
+            null
+        }
+        val backendName = gpu?.description ?: "CPU tiled fallback"
+        progress("Alignment complete · $backendName")
+        val handles = ArrayList<Handle>()
+        try {
+            progress("Opening image regions…")
+            frames.forEach { frame ->
+                val pfd = resolver.openFileDescriptor(frame.uri, "r") ?: error("Could not open a selected photograph.")
+                try {
+                    val decoder = BitmapRegionDecoder.newInstance(pfd.fileDescriptor, false)
+                        ?: error("The image provider does not support region decoding.")
+                    handles += Handle(frame, pfd, decoder)
+                } catch (t: Throwable) {
+                    pfd.close()
+                    throw t
+                }
+            }
+
+            val maxBandPixels = ow * min(BAND_HEIGHT, oh)
+            var cpuSums: IntArray? = if (gpu == null) IntArray(maxBandPixels * 4) else null
+            val encoder = StreamingPngEncoder(output, ow, oh)
+            try {
+                var bandY = 0
+                while (bandY < oh) {
+                    val bandH = min(BAND_HEIGHT, oh - bandY)
+                    val bandPixels = ow * bandH
+                    if (gpu != null) {
+                        gpu.beginBand(ow, bandH)
+                    } else {
+                        val sums = cpuSums!!
+                        if (sums.size != bandPixels * 4) cpuSums = IntArray(bandPixels * 4) else sums.fill(0)
+                    }
+                    var basePixels: IntArray? = null
+                    var baseY = 0
+
+                    for (i in accepted) {
+                        val shift = alignments[i]
+                        val sy0 = (floor((bandY - 1f) / scale + shift.dy).toInt() - 2).coerceIn(0, h - 1)
+                        val sy1 = (ceil((bandY + bandH).toFloat() / scale + shift.dy).toInt() + 2).coerceIn(sy0 + 1, h)
+                        val region = decodeBand(handles[i], sy0, sy1)
+                        if (i == alignments.first().referenceIndex) {
+                            val referencePixels = IntArray(region.width * region.height)
+                            region.getPixels(referencePixels, 0, region.width, 0, 0, region.width, region.height)
+                            basePixels = referencePixels
+                            baseY = sy0
+                        }
+                        if (gpu != null) {
+                            gpu.accumulate(region, sy0, bandY, scale, shift.dx, shift.dy, frameWeight(shift))
+                        } else {
+                            val input = IntArray(region.width * region.height)
+                            region.getPixels(input, 0, region.width, 0, 0, region.width, region.height)
+                            splat(input, region.width, region.height, sy0, bandY, bandH, ow, scale, shift.dx, shift.dy, frameWeight(shift), cpuSums!!)
+                        }
+                        region.recycle()
+                    }
+
+                    val base = basePixels ?: error("Could not decode reference frame region.")
+                    val sums = gpu?.readAccumulation() ?: cpuSums!!
+                    val row = ByteArray(ow * 3)
+                    val plane = bandPixels
+                    for (y in 0 until bandH) {
+                        val gy = bandY + y
+                        var at = 0
+                        for (x in 0 until ow) {
+                            val p = y * ow + x
+                            val wt = sums[3 * plane + p].toLong() and 0xffffffffL
+                            val rgb = if (wt > 0L) {
+                                val r = ((sums[p].toLong() and 0xffffffffL) / wt).toInt().coerceIn(0, 255)
+                                val g = ((sums[plane + p].toLong() and 0xffffffffL) / wt).toInt().coerceIn(0, 255)
+                                val b = ((sums[2 * plane + p].toLong() and 0xffffffffL) / wt).toInt().coerceIn(0, 255)
+                                (r shl 16) or (g shl 8) or b
+                            } else {
+                                val sx = (x / scale).coerceIn(0, w - 1)
+                                val sy = (gy / scale).coerceIn(0, h - 1)
+                                val by = (sy - baseY).coerceIn(0, base.size / w - 1)
+                                base[by * w + sx] and 0x00ffffff
+                            }
+                            row[at++] = (rgb shr 16).toByte()
+                            row[at++] = (rgb shr 8).toByte()
+                            row[at++] = rgb.toByte()
+                        }
+                        encoder.writeRow(row)
+                    }
+                    bandY += bandH
+                    progress("Reconstructing ${(bandY * 100 / oh).coerceIn(0, 100)}% · $backendName")
+                }
+                encoder.finish()
+            } finally {
+                encoder.close()
+            }
+            return SrSummary(ow, oh, accepted.size, frames.size, alignments.first().referenceIndex, alignments.map {
+                SrShift(it.dx, it.dy, it.score, it.accepted)
+            }, backendName)
+        } finally {
+            handles.asReversed().forEach { runCatching { it.close() } }
+            runCatching { gpu?.close() }
+        }
+    }
+
+    private data class ShiftSet(val referenceIndex: Int, val dx: Float, val dy: Float, val score: Float, val accepted: Boolean)
+    private data class Preview(val gray: FloatArray, val width: Int, val height: Int, val sharpness: Float)
+
+    private fun analyse(resolver: ContentResolver, frames: List<SrFrame>): List<ShiftSet> {
+        var refIndex = 0
+        var ref: Preview? = null
+        frames.forEachIndexed { i, frame ->
+            val p = preview(resolver, frame)
+            if (ref == null || p.sharpness > ref!!.sharpness) {
+                ref = p
+                refIndex = i
+            }
+        }
+        val reference = ref ?: error("Could not decode a reference frame.")
+        require(reference.sharpness > 0f) { "The selected images do not contain enough detail for alignment." }
+        return frames.mapIndexed { i, frame ->
+            if (i == refIndex) ShiftSet(refIndex, 0f, 0f, 1f, true)
+            else {
+                val p = preview(resolver, frame)
+                if (p.width != reference.width || p.height != reference.height) ShiftSet(refIndex, 0f, 0f, 0f, false)
+                else {
+                    val (px, py, score) = align(reference.gray, p.gray, p.width, p.height)
+                    val dx = px * frame.width / p.width
+                    val dy = py * frame.height / p.height
+                    ShiftSet(refIndex, dx, dy, score, score >= 0.10f && abs(px) <= 8f && abs(py) <= 8f && p.sharpness > 0f)
+                }
+            }
+        }
+    }
+
+    private fun preview(resolver: ContentResolver, frame: SrFrame): Preview {
+        var sample = 1
+        while (max(frame.width / sample, frame.height / sample) > 320) sample *= 2
+        val decoded = resolver.openInputStream(frame.uri)!!.use {
+            BitmapFactory.decodeStream(it, null, BitmapFactory.Options().apply {
+                inSampleSize = sample
+                inPreferredConfig = Bitmap.Config.RGB_565
+            })
+        } ?: error("Could not decode an alignment preview.")
+        val rotated = rotate(decoded, frame.orientation)
+        val pixels = IntArray(rotated.width * rotated.height)
+        rotated.getPixels(pixels, 0, rotated.width, 0, 0, rotated.width, rotated.height)
+        val gray = FloatArray(pixels.size) { n ->
+            val c = pixels[n]
+            ((c shr 16 and 255) * 0.299f + (c shr 8 and 255) * 0.587f + (c and 255) * 0.114f)
+        }
+        val sharpness = laplacian(gray, rotated.width, rotated.height)
+        val result = Preview(gray, rotated.width, rotated.height, sharpness)
+        rotated.recycle()
+        return result
+    }
+
+    private fun rotate(bitmap: Bitmap, orientation: Int): Bitmap {
+        val degrees = when (orientation) { 3 -> 180f; 6 -> 90f; 8 -> 270f; else -> 0f }
+        if (degrees == 0f) return bitmap
+        val result = Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, Matrix().apply { postRotate(degrees) }, true)
+        if (result !== bitmap) bitmap.recycle()
+        return result
+    }
+
+    private fun laplacian(a: FloatArray, w: Int, h: Int): Float {
+        if (w < 5 || h < 5) return 0f
+        var s = 0.0; var s2 = 0.0; var n = 0
+        for (y in 1 until h - 1 step 2) for (x in 1 until w - 1 step 2) {
+            val i = y * w + x
+            val v = 4f * a[i] - a[i - 1] - a[i + 1] - a[i - w] - a[i + w]
+            s += v; s2 += v * v; n++
+        }
+        val mean = s / n
+        return (s2 / n - mean * mean).toFloat().coerceAtLeast(0f)
+    }
+
+    private fun align(a: FloatArray, b: FloatArray, w: Int, h: Int): Triple<Float, Float, Float> {
+        val radius = 8
+        val margin = radius + 4
+        fun score(dx: Int, dy: Int): Double {
+            var sa = 0.0; var sb = 0.0; var saa = 0.0; var sbb = 0.0; var sab = 0.0; var n = 0
+            for (y in margin until h - margin step 3) for (x in margin until w - margin step 3) {
+                val av = a[y * w + x].toDouble()
+                val bv = b[(y + dy) * w + x + dx].toDouble()
+                sa += av; sb += bv; saa += av * av; sbb += bv * bv; sab += av * bv; n++
+            }
+            if (n < 30) return -1e20
+            val cov = sab - sa * sb / n
+            return cov / sqrt(max(1e-9, (saa - sa * sa / n) * (sbb - sb * sb / n)))
+        }
+        var bx = 0; var by = 0; var best = -1e20
+        for (dy in -radius..radius) for (dx in -radius..radius) {
+            val value = score(dx, dy)
+            if (value > best) { best = value; bx = dx; by = dy }
+        }
+        fun sub(l: Double, c: Double, r: Double): Float {
+            val d = l - 2 * c + r
+            return if (abs(d) < 1e-9) 0f else (0.5 * (l - r) / d).toFloat().coerceIn(-0.5f, 0.5f)
+        }
+        return Triple(bx + sub(score(bx - 1, by), best, score(bx + 1, by)),
+            by + sub(score(bx, by - 1), best, score(bx, by + 1)), best.toFloat())
+    }
+
+    private fun frameWeight(shift: ShiftSet): Float =
+        if (shift.score >= 0.999f) 1f else sqrt((shift.score.coerceAtLeast(0f) + 0.1f) / 1.1f).coerceIn(0.35f, 1f)
+
+    private fun splat(
+        pixels: IntArray, sw: Int, sh: Int, sourceY: Int, bandY: Int, bandH: Int,
+        ow: Int, scale: Int, dx: Float, dy: Float, frameWeight: Float, sums: IntArray
+    ) {
+        val plane = ow * bandH
+        for (y in 0 until sh) for (x in 0 until sw) {
+            val c = pixels[y * sw + x]
+            val px = (x - dx) * scale
+            val py = (sourceY + y - dy) * scale - bandY
+            val ix = floor(px).toInt(); val iy = floor(py).toInt()
+            val fx = px - ix; val fy = py - iy
+            for (oy in 0..1) for (ox in 0..1) {
+                val tx = ix + ox; val ty = iy + oy
+                if (tx !in 0 until ow || ty !in 0 until bandH) continue
+                val wt = (if (ox == 0) 1f - fx else fx) * (if (oy == 0) 1f - fy else fy) * frameWeight
+                if (wt <= 0f) continue
+                val p = ty * ow + tx
+                sums[p] += (((c shr 16) and 255) * wt * 65536f).roundToInt()
+                sums[plane + p] += (((c shr 8) and 255) * wt * 65536f).roundToInt()
+                sums[2 * plane + p] += ((c and 255) * wt * 65536f).roundToInt()
+                sums[3 * plane + p] += (wt * 65536f).roundToInt()
+            }
+        }
+    }
+
+    private class Handle(val frame: SrFrame, private val pfd: ParcelFileDescriptor, private val decoder: BitmapRegionDecoder) : Closeable {
+        override fun close() {
+            runCatching { decoder.recycle() }
+            runCatching { pfd.close() }
+        }
+        fun decode(rect: Rect): Bitmap = decoder.decodeRegion(rect, BitmapFactory.Options().apply {
+            inPreferredConfig = Bitmap.Config.ARGB_8888
+        }) ?: error("Could not decode an image region.")
+    }
+
+    private fun decodeBand(handle: Handle, y0: Int, y1: Int): Bitmap {
+        val f = handle.frame
+        val rect = when (f.orientation) {
+            1 -> Rect(0, y0, f.rawWidth, y1)
+            3 -> Rect(0, f.rawHeight - y1, f.rawWidth, f.rawHeight - y0)
+            6 -> Rect(y0, 0, y1, f.rawHeight)
+            8 -> Rect(f.rawWidth - y1, 0, f.rawWidth - y0, f.rawHeight)
+            else -> error("Mirrored EXIF orientations are not supported.")
+        }
+        val bitmap = handle.decode(rect)
+        if (f.orientation == 1) return bitmap
+        val degrees = when (f.orientation) { 3 -> 180f; 6 -> 90f; else -> 270f }
+        val result = Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, Matrix().apply { postRotate(degrees) }, true)
+        if (result !== bitmap) bitmap.recycle()
+        return result
+    }
+}
+
+private class StreamingPngEncoder(output: OutputStream, private val width: Int, private val height: Int) : Closeable {
+    private val data = DataOutputStream(BufferedOutputStream(output, 64 * 1024))
+    private val idat = IdatStream(data)
+    private val deflater = Deflater(Deflater.DEFAULT_COMPRESSION)
+    private val compressed = DeflaterOutputStream(idat, deflater, 64 * 1024)
+    private var rows = 0
+    private var finished = false
+
+    init {
+        data.write(byteArrayOf(137.toByte(), 80, 78, 71, 13, 10, 26, 10))
+        val header = ByteBuffer.allocate(13).order(ByteOrder.BIG_ENDIAN)
+            .putInt(width).putInt(height).put(8.toByte()).put(2.toByte()).put(0.toByte()).put(0.toByte()).put(0.toByte()).array()
+        chunk(data, "IHDR", header)
+    }
+
+    fun writeRow(rgb: ByteArray) {
+        require(rows < height && rgb.size == width * 3)
+        compressed.write(0)
+        compressed.write(rgb)
+        rows++
+    }
+
+    fun finish() {
+        if (finished) return
+        check(rows == height) { "PNG stream ended before all image rows were written." }
+        compressed.finish()
+        idat.finish()
+        chunk(data, "IEND", ByteArray(0))
+        data.flush()
+        deflater.end()
+        finished = true
+    }
+
+    override fun close() {
+        if (!finished) {
+            runCatching { deflater.end() }
+            finished = true
+        }
+    }
+
+    private class IdatStream(private val data: DataOutputStream) : OutputStream() {
+        private val bytes = ByteArray(64 * 1024)
+        private var used = 0
+        override fun write(value: Int) {
+            bytes[used++] = value.toByte()
+            if (used == bytes.size) flushChunk()
+        }
+        override fun write(source: ByteArray, offset: Int, length: Int) {
+            var at = offset
+            var left = length
+            while (left > 0) {
+                val count = min(left, bytes.size - used)
+                System.arraycopy(source, at, bytes, used, count)
+                used += count
+                at += count
+                left -= count
+                if (used == bytes.size) flushChunk()
+            }
+        }
+        fun finish() { if (used > 0) flushChunk() }
+        private fun flushChunk() {
+            chunk(data, "IDAT", bytes.copyOf(used))
+            used = 0
+        }
+        override fun flush() = Unit
+        override fun close() = finish()
+    }
+
+    companion object {
+        private fun chunk(out: DataOutputStream, type: String, payload: ByteArray) {
+            out.writeInt(payload.size)
+            val name = type.toByteArray(Charsets.US_ASCII)
+            out.write(name)
+            out.write(payload)
+            val crc = CRC32()
+            crc.update(name)
+            crc.update(payload)
+            out.writeInt(crc.value.toInt())
+        }
+    }
+}
