@@ -54,8 +54,13 @@ internal object TiledMultiFrameSr {
         } else {
             "CPU · original bilinear scatter baseline"
         }
-        val processingOrder = listOf(alignments.first().referenceIndex) +
-            accepted.filter { it != alignments.first().referenceIndex }
+        val referenceIndex = alignments.first().referenceIndex
+        val processingOrder = listOf(referenceIndex) + accepted.filter { it != referenceIndex }
+        val backProjectionIndices = if (useGather) {
+            (listOf(referenceIndex) + accepted.filter { it != referenceIndex }
+                .sortedByDescending { alignments[it].score * alignments[it].motion.averageConfidence })
+                .take(4).toSet()
+        } else emptySet()
         progress("Alignment complete · $backendName")
         val handles = ArrayList<Handle>()
         try {
@@ -93,11 +98,14 @@ internal object TiledMultiFrameSr {
                     var basePixels: IntArray? = null
                     var baseY = 0
                     var referenceStats: FloatArray? = null
+                    val backProjectionFrames = ArrayList<BackProjectionFrame>(backProjectionIndices.size)
 
                     for (i in processingOrder) {
                         val shift = alignments[i]
-                        val sy0 = (floor((bandY - 1f) / scale + shift.dy).toInt() - 2).coerceIn(0, h - 1)
-                        val sy1 = (ceil((bandY + bandH).toFloat() / scale + shift.dy).toInt() + 2).coerceIn(sy0 + 1, h)
+                        val minimumMotionY = if (useGather) shift.motion.minDy else shift.dy
+                        val maximumMotionY = if (useGather) shift.motion.maxDy else shift.dy
+                        val sy0 = (floor((bandY - 1f) / scale + minimumMotionY).toInt() - 2).coerceIn(0, h - 1)
+                        val sy1 = (ceil((bandY + bandH).toFloat() / scale + maximumMotionY).toInt() + 2).coerceIn(sy0 + 1, h)
                         val region = decodeBand(handles[i], sy0, sy1)
                         val input = IntArray(region.width * region.height)
                         region.getPixels(input, 0, region.width, 0, 0, region.width, region.height)
@@ -120,11 +128,17 @@ internal object TiledMultiFrameSr {
                                 shift.dx, shift.dy, frameWeight(shift),
                                 i == alignments.first().referenceIndex,
                                 referenceStats ?: error("Reference statistics were not prepared."),
-                                gatherSums!!
+                                gatherSums!!,
+                                shift.motion
                             )
                         } else {
                             splat(input, region.width, region.height, sy0, bandY, bandH, ow, scale,
                                 shift.dx, shift.dy, frameWeight(shift), cpuSums!!)
+                        }
+                        if (i in backProjectionIndices) {
+                            backProjectionFrames += BackProjectionFrame(
+                                input, region.width, region.height, sy0, shift.motion, frameWeight(shift)
+                            )
                         }
                         region.recycle()
                     }
@@ -134,6 +148,34 @@ internal object TiledMultiFrameSr {
                     val floatingSums = if (useGather) gatherSums!! else null
                     val row = ByteArray(ow * 3)
                     val plane = bandPixels
+                    if (useGather) {
+                        val sums = floatingSums!!
+                        for (p in 0 until plane) {
+                            val weight = sums[3 * plane + p]
+                            if (weight > 1e-8f) {
+                                sums[p] /= weight
+                                sums[plane + p] /= weight
+                                sums[2 * plane + p] /= weight
+                            } else {
+                                val x = p % ow
+                                val y = p / ow
+                                val sourceX = ((x + 0.5f) / scale - 0.5f).coerceIn(0f, (w - 1).toFloat())
+                                val sourceY = ((bandY + y + 0.5f) / scale - 0.5f - baseY)
+                                    .coerceIn(0f, (base.size / w - 1).toFloat())
+                                val rgb = bilinearSample(base, w, base.size / w, sourceX, sourceY)
+                                sums[p] = AdaptiveGatherReconstruction.srgbToLinearByte((rgb shr 16) and 255)
+                                sums[plane + p] = AdaptiveGatherReconstruction.srgbToLinearByte((rgb shr 8) and 255)
+                                sums[2 * plane + p] = AdaptiveGatherReconstruction.srgbToLinearByte(rgb and 255)
+                            }
+                            sums[3 * plane + p] = 1f
+                        }
+                        if (backProjectionFrames.size >= 2) {
+                            progress("Back-projecting detail · 2 robust passes…")
+                            RobustBackProjection.refineBand(
+                                sums, ow, bandH, bandY, scale, backProjectionFrames, 2
+                            )
+                        }
+                    }
                     for (y in 0 until bandH) {
                         val gy = bandY + y
                         var at = 0
@@ -141,17 +183,10 @@ internal object TiledMultiFrameSr {
                             val p = y * ow + x
                             val rgb = if (useGather) {
                                 val sums = floatingSums!!
-                                val wt = sums[3 * plane + p]
-                                if (wt > 1e-8f) {
-                                    val r = AdaptiveGatherReconstruction.linearToSrgbByte(sums[p] / wt)
-                                    val g = AdaptiveGatherReconstruction.linearToSrgbByte(sums[plane + p] / wt)
-                                    val b = AdaptiveGatherReconstruction.linearToSrgbByte(sums[2 * plane + p] / wt)
-                                    (r shl 16) or (g shl 8) or b
-                                } else {
-                                    val sourceX = (x.toFloat() / scale).coerceIn(0f, (w - 1).toFloat())
-                                    val sourceY = (gy.toFloat() / scale - baseY).coerceIn(0f, (base.size / w - 1).toFloat())
-                                    bilinearSample(base, w, base.size / w, sourceX, sourceY)
-                                }
+                                val r = AdaptiveGatherReconstruction.linearToSrgbByte(sums[p])
+                                val g = AdaptiveGatherReconstruction.linearToSrgbByte(sums[plane + p])
+                                val b = AdaptiveGatherReconstruction.linearToSrgbByte(sums[2 * plane + p])
+                                (r shl 16) or (g shl 8) or b
                             } else {
                                 val sums = integerSums!!
                                 val wt = sums[3 * plane + p].toLong() and 0xffffffffL
@@ -188,31 +223,54 @@ internal object TiledMultiFrameSr {
         }
     }
 
-    private data class ShiftSet(val referenceIndex: Int, val dx: Float, val dy: Float, val score: Float, val accepted: Boolean)
+    private data class ShiftSet(
+        val referenceIndex: Int,
+        val dx: Float,
+        val dy: Float,
+        val score: Float,
+        val accepted: Boolean,
+        val motion: SrMotionField
+    )
     private data class Preview(val gray: FloatArray, val width: Int, val height: Int, val sharpness: Float)
 
     private fun analyse(resolver: ContentResolver, frames: List<SrFrame>): List<ShiftSet> {
         var refIndex = 0
         var ref: Preview? = null
         frames.forEachIndexed { i, frame ->
-            val p = preview(resolver, frame)
-            if (ref == null || p.sharpness > ref!!.sharpness) {
-                ref = p
+            val candidate = preview(resolver, frame)
+            if (ref == null || candidate.sharpness > ref!!.sharpness) {
+                ref = candidate
                 refIndex = i
+            } else {
+                candidate.let { }
             }
         }
         val reference = ref ?: error("Could not decode a reference frame.")
         require(reference.sharpness > 0f) { "The selected images do not contain enough detail for alignment." }
         return frames.mapIndexed { i, frame ->
-            if (i == refIndex) ShiftSet(refIndex, 0f, 0f, 1f, true)
-            else {
-                val p = preview(resolver, frame)
-                if (p.width != reference.width || p.height != reference.height) ShiftSet(refIndex, 0f, 0f, 0f, false)
-                else {
-                    val (px, py, score) = align(reference.gray, p.gray, p.width, p.height)
-                    val dx = px * frame.width / p.width
-                    val dy = py * frame.height / p.height
-                    ShiftSet(refIndex, dx, dy, score, score >= 0.10f && abs(px) <= 8f && abs(py) <= 8f && p.sharpness > 0f)
+            if (i == refIndex) {
+                ShiftSet(
+                    refIndex, 0f, 0f, 1f, true,
+                    SrMotionField.identity(frame.width, frame.height, reference.width, reference.height)
+                )
+            } else {
+                val candidate = preview(resolver, frame)
+                if (candidate.width != reference.width || candidate.height != reference.height) {
+                    ShiftSet(
+                        refIndex, 0f, 0f, 0f, false,
+                        SrMotionField.identity(frame.width, frame.height, reference.width, reference.height)
+                    )
+                } else {
+                    val estimate = HierarchicalTileAligner.estimate(
+                        reference.gray, candidate.gray, candidate.width, candidate.height,
+                        frame.width, frame.height
+                    )
+                    val dx = estimate.dx * frame.width / candidate.width
+                    val dy = estimate.dy * frame.height / candidate.height
+                    val accepted = estimate.score >= 0.10f &&
+                        abs(estimate.dx) <= 24f && abs(estimate.dy) <= 24f &&
+                        candidate.sharpness > 0f
+                    ShiftSet(refIndex, dx, dy, estimate.score, accepted, estimate.field)
                 }
             }
         }

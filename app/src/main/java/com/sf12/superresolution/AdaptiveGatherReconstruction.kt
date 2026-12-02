@@ -90,7 +90,8 @@ internal object AdaptiveGatherReconstruction {
         frameWeight: Float,
         isReference: Boolean,
         referenceStats: FloatArray,
-        sums: FloatArray
+        sums: FloatArray,
+        motion: SrMotionField? = null
     ) {
         val plane = outputWidth * bandHeight
         IntStream.range(0, bandHeight).parallel().forEach { outputY ->
@@ -104,8 +105,11 @@ internal object AdaptiveGatherReconstruction {
 
             for (x in 0 until outputWidth) {
                 val referenceX = (x + 0.5f) / scale - 0.5f
-                val sourceX = referenceX + dx
+                val localMotion = motion?.sample(referenceX, referenceY) ?: SrMotionSample(dx, dy, 1f)
+                val sourceX = referenceX + localMotion.dx
+                val localSourceY = referenceY + localMotion.dy - sourceRegionY
                 val centerX = sourceX.roundToInt()
+                val localCenterY = localSourceY.roundToInt()
 
                 // Load the 3x3 neighbourhood once. Clamped values are used only
                 // for gradient estimation; out-of-image samples are not fused.
@@ -163,11 +167,11 @@ internal object AdaptiveGatherReconstruction {
                     val sigma = (0.025f + 0.65f * localStd).coerceIn(0.025f, 0.20f)
                     max(0.02f, exp((-0.5f * colorDistance / (sigma * sigma)).toDouble()).toFloat())
                 }
-                val combinedWeight = frameWeight * robustness
+                val combinedWeight = frameWeight * robustness * localMotion.confidence
                 val outputPixel = outputY * outputWidth + x
 
                 for (ky in 0..2) {
-                    val sampleY = centerY + ky - 1
+                    val sampleY = localCenterY + ky - 1
                     if (sampleY !in 0 until sourceHeight) continue
                     val offsetY = (sourceRegionY + sampleY).toFloat() - sourceY
                     for (kx in 0..2) {
@@ -192,6 +196,8 @@ internal object AdaptiveGatherReconstruction {
             }
         }
     }
+
+    fun srgbToLinearByte(encoded: Int): Float = srgbToLinear[encoded.coerceIn(0, 255)]
 
     fun linearToSrgbByte(linear: Float): Int {
         val value = linear.coerceIn(0f, 1f)

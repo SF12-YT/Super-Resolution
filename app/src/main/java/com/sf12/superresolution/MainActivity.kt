@@ -199,7 +199,7 @@ class MainActivity : ComponentActivity() {
                         shape = SegmentedButtonDefaults.itemShape(1, 2)
                     ) { Text("Scatter baseline") }
                 }
-                Text("Adaptive gather is an experimental 3×3 edge-aware RGB fusion method and is slower than the previous scatter baseline. Run both on the same burst to compare.", style = MaterialTheme.typography.bodySmall)
+                Text("Adaptive gather uses coarse-to-fine global alignment, a local tile-motion field, linear-light fusion and two robust back-projection passes. A small set of aligned source tiles is retained per output band for refinement.", style = MaterialTheme.typography.bodySmall)
                 Text("3× from a 4032 × 3024 source creates a 12096 × 9072 image. PNG output can be large; choose a destination with sufficient free space.", style = MaterialTheme.typography.bodySmall)
                 Button(
                     onClick = { saver.launch("super-resolution-${System.currentTimeMillis()}.png") },
@@ -209,7 +209,7 @@ class MainActivity : ComponentActivity() {
             }
             if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
             Text(status, style = MaterialTheme.typography.bodySmall)
-            Text("GPU compute remains temporarily disabled. Adaptive gather uses a 3×3 edge-adaptive kernel, linear-light RGB fusion and local consistency weighting. The scatter baseline preserves the previous method for comparison. Alignment is still global translation-only; rotation, parallax and complex local motion can reduce quality.", style = MaterialTheme.typography.labelSmall)
+            Text("CPU performs hierarchical tile alignment and robust reconstruction. RAM use is bounded by 48-row output bands and a small refinement-frame cache. GPU compute remains disabled pending validation of the earlier OpenGL error on a physical device. Local motion estimation cannot fully correct large parallax, occlusion or independently moving objects.", style = MaterialTheme.typography.labelSmall)
         }
     }
 }
