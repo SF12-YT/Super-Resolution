@@ -11,8 +11,8 @@ import kotlin.math.sqrt
 internal data class SrMotionSample(val dx: Float, val dy: Float, val confidence: Float)
 
 internal class SrMotionField(
-    private val sourceWidth: Int,
-    private val sourceHeight: Int,
+    internal val sourceWidth: Int,
+    internal val sourceHeight: Int,
     private val previewWidth: Int,
     private val previewHeight: Int,
     private val originX: Float,
@@ -35,7 +35,8 @@ internal class SrMotionField(
     val maxDy = dy.maxOrNull() ?: 0f
     val averageConfidence = if (confidence.isNotEmpty()) confidence.average().toFloat() else 0f
 
-    fun sample(referenceX: Float, referenceY: Float): SrMotionSample {
+    fun sampleInto(referenceX: Float, referenceY: Float, destination: FloatArray) {
+        require(destination.size >= 3)
         val previewX = referenceX * (previewWidth - 1f) / max(1f, sourceWidth - 1f)
         val previewY = referenceY * (previewHeight - 1f) / max(1f, sourceHeight - 1f)
         val gridX = if (columns > 1) ((previewX - originX) / spacingX).coerceIn(0f, (columns - 1).toFloat()) else 0f
@@ -46,16 +47,29 @@ internal class SrMotionField(
         val y1 = min(y0 + 1, rows - 1)
         val fx = gridX - x0
         val fy = gridY - y0
-        fun interpolate(values: FloatArray): Float {
-            val a = values[y0 * columns + x0] * (1f - fx) + values[y0 * columns + x1] * fx
-            val b = values[y1 * columns + x0] * (1f - fx) + values[y1 * columns + x1] * fx
-            return a * (1f - fy) + b * fy
-        }
-        return SrMotionSample(
-            interpolate(dx),
-            interpolate(dy),
-            interpolate(confidence).coerceIn(0.1f, 1f)
-        )
+        destination[0] = interpolate(dx, x0, y0, x1, y1, fx, fy)
+        destination[1] = interpolate(dy, x0, y0, x1, y1, fx, fy)
+        destination[2] = interpolate(confidence, x0, y0, x1, y1, fx, fy).coerceIn(0.1f, 1f)
+    }
+
+    fun sample(referenceX: Float, referenceY: Float): SrMotionSample {
+        val values = FloatArray(3)
+        sampleInto(referenceX, referenceY, values)
+        return SrMotionSample(values[0], values[1], values[2])
+    }
+
+    private fun interpolate(
+        values: FloatArray,
+        x0: Int,
+        y0: Int,
+        x1: Int,
+        y1: Int,
+        fx: Float,
+        fy: Float
+    ): Float {
+        val a = values[y0 * columns + x0] * (1f - fx) + values[y0 * columns + x1] * fx
+        val b = values[y1 * columns + x0] * (1f - fx) + values[y1 * columns + x1] * fx
+        return a * (1f - fy) + b * fy
     }
 
     companion object {

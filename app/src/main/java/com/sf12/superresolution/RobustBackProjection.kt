@@ -24,6 +24,7 @@ internal data class BackProjectionFrame(
  * isolated ringing without blurring the reconstructed image itself.
  */
 internal object RobustBackProjection {
+    private val neighborOffsets = intArrayOf(-1, 1, -1000000, 1000000)
     private val srgbToLinear = FloatArray(256) { value ->
         val channel = value / 255f
         if (channel <= 0.04045f) channel / 12.92f
@@ -54,20 +55,21 @@ internal object RobustBackProjection {
             }
 
             for (frame in sourceFrames) {
+                val flowValues = FloatArray(3)
                 for (localY in 0 until frame.height) {
                     val sourceY = frame.sourceY + localY
                     for (sourceX in 0 until frame.width) {
                         var referenceX = sourceX.toFloat()
                         var referenceY = sourceY.toFloat()
                         repeat(3) {
-                            val flow = frame.motion.sample(referenceX, referenceY)
-                            referenceX = sourceX - flow.dx
-                            referenceY = sourceY - flow.dy
+                            frame.motion.sampleInto(referenceX, referenceY, flowValues)
+                            referenceX = sourceX - flowValues[0]
+                            referenceY = sourceY - flowValues[1]
                         }
-                        if (referenceX < 0f || referenceX > frame.motionSourceWidthMinusOne() ||
+                        if (referenceX < 0f || referenceX > frame.motion.sourceWidth - 1f ||
                             referenceY < firstReferenceY || referenceY > lastReferenceY) continue
 
-                        val flow = frame.motion.sample(referenceX, referenceY)
+                        frame.motion.sampleInto(referenceX, referenceY, flowValues)
                         val highX = (referenceX + 0.5f) * scale - 0.5f
                         val highY = (referenceY + 0.5f) * scale - 0.5f - bandY
                         if (highX < 0f || highX > outputWidth - 1f || highY < 0f || highY > bandHeight - 1f) continue
@@ -88,7 +90,7 @@ internal object RobustBackProjection {
                                 0.0722f * residualB * residualB
                         )
                         val huber = if (magnitude <= 0.08f) 1f else 0.08f / max(magnitude, 1e-6f)
-                        val sampleWeight = frame.frameWeight * flow.confidence * huber
+                        val sampleWeight = frame.frameWeight * flowValues[2] * huber
                         if (sampleWeight <= 1e-4f) continue
 
                         val x0 = floor(highX).toInt()
@@ -118,9 +120,18 @@ internal object RobustBackProjection {
                     var smoothR = ownR
                     var smoothG = ownG
                     var smoothB = ownB
-                    for (offset in intArrayOf(-1, 1, -outputWidth, outputWidth)) {
-                        val nx = x + offset % outputWidth
-                        val ny = y + offset / outputWidth
+                    for (offset in neighborOffsets) {
+                        val nx = when (offset) {
+                            -1 -> x - 1
+                            1 -> x + 1
+                            -1000000 -> x
+                            else -> x
+                        }
+                        val ny = when (offset) {
+                            -1, 1 -> y
+                            -1000000 -> y - 1
+                            else -> y + 1
+                        }
                         if (nx !in 0 until outputWidth || ny !in 0 until bandHeight) continue
                         val neighbor = ny * outputWidth + nx
                         val neighborWeight = corrections[3 * plane + neighbor]

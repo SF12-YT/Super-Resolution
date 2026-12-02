@@ -97,17 +97,21 @@ internal object AdaptiveGatherReconstruction {
         IntStream.range(0, bandHeight).parallel().forEach { outputY ->
             val globalOutputY = bandY + outputY
             val referenceY = (globalOutputY + 0.5f) / scale - 0.5f
-            val sourceY = referenceY + dy
-            val localSourceY = sourceY - sourceRegionY
-            val centerY = localSourceY.roundToInt()
             val sampleColors = IntArray(9)
             val sampleLumas = FloatArray(9)
+            val motionValues = FloatArray(3)
 
             for (x in 0 until outputWidth) {
                 val referenceX = (x + 0.5f) / scale - 0.5f
-                val localMotion = motion?.sample(referenceX, referenceY) ?: SrMotionSample(dx, dy, 1f)
-                val sourceX = referenceX + localMotion.dx
-                val localSourceY = referenceY + localMotion.dy - sourceRegionY
+                if (motion != null) {
+                    motion.sampleInto(referenceX, referenceY, motionValues)
+                } else {
+                    motionValues[0] = dx
+                    motionValues[1] = dy
+                    motionValues[2] = 1f
+                }
+                val sourceX = referenceX + motionValues[0]
+                val localSourceY = referenceY + motionValues[1] - sourceRegionY
                 val centerX = sourceX.roundToInt()
                 val localCenterY = localSourceY.roundToInt()
 
@@ -116,7 +120,7 @@ internal object AdaptiveGatherReconstruction {
                 for (ky in 0..2) {
                     for (kx in 0..2) {
                         val sampleX = (centerX + kx - 1).coerceIn(0, sourceWidth - 1)
-                        val sampleY = (centerY + ky - 1).coerceIn(0, sourceHeight - 1)
+                        val sampleY = (localCenterY + ky - 1).coerceIn(0, sourceHeight - 1)
                         val index = ky * 3 + kx
                         val color = pixels[sampleY * sourceWidth + sampleX]
                         sampleColors[index] = color
@@ -167,7 +171,7 @@ internal object AdaptiveGatherReconstruction {
                     val sigma = (0.025f + 0.65f * localStd).coerceIn(0.025f, 0.20f)
                     max(0.02f, exp((-0.5f * colorDistance / (sigma * sigma)).toDouble()).toFloat())
                 }
-                val combinedWeight = frameWeight * robustness * localMotion.confidence
+                val combinedWeight = frameWeight * robustness * motionValues[2]
                 val outputPixel = outputY * outputWidth + x
 
                 for (ky in 0..2) {
