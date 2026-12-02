@@ -102,7 +102,7 @@ internal class Gles31SplatBackend private constructor() : Closeable {
         GLES31.glUniform1f(uDx, dx)
         GLES31.glUniform1f(uDy, dy)
         GLES31.glUniform1f(uFrameWeight, frameWeight)
-        GLES31.glDispatchCompute(ceil(bitmap.width / 16.0).toInt(), ceil(bitmap.height / 16.0).toInt(), 1)
+        GLES31.glDispatchCompute(ceil(bitmap.width / 8.0).toInt(), ceil(bitmap.height / 8.0).toInt(), 1)
         GLES31.glMemoryBarrier(GLES31.GL_SHADER_STORAGE_BARRIER_BIT)
         GLES31.glBindTexture(GLES31.GL_TEXTURE_2D, 0)
         checkGl("GPU frame accumulation")
@@ -241,7 +241,7 @@ internal class Gles31SplatBackend private constructor() : Closeable {
             #version 310 es
             precision highp float;
             precision highp int;
-            layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+            layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
             layout(rgba8, binding = 0) readonly uniform highp image2D uFrame;
             layout(std430, binding = 0) buffer Accumulation { uint accum[]; };
 
@@ -274,11 +274,12 @@ internal class Gles31SplatBackend private constructor() : Closeable {
                         uint fixedWeight = uint(round(wx * wy * uFrameWeight * 4096.0));
                         if (fixedWeight == 0u) continue;
 
-                        uint base = uint((target.y * uOutWidth + target.x) * 4);
-                        atomicAdd(accum[base], uint(round(rgba.r * 255.0 * float(fixedWeight))));
-                        atomicAdd(accum[base + 1u], uint(round(rgba.g * 255.0 * float(fixedWeight))));
-                        atomicAdd(accum[base + 2u], uint(round(rgba.b * 255.0 * float(fixedWeight))));
-                        atomicAdd(accum[base + 3u], fixedWeight);
+                        uint pixel = uint(target.y * uOutWidth + target.x);
+                        uint plane = uint(uOutWidth * uBandHeight);
+                        atomicAdd(accum[pixel], uint(round(rgba.r * 255.0 * float(fixedWeight))));
+                        atomicAdd(accum[plane + pixel], uint(round(rgba.g * 255.0 * float(fixedWeight))));
+                        atomicAdd(accum[2u * plane + pixel], uint(round(rgba.b * 255.0 * float(fixedWeight))));
+                        atomicAdd(accum[3u * plane + pixel], fixedWeight);
                     }
                 }
             }

@@ -120,10 +120,9 @@ internal object TiledMultiFrameSr {
                                 val b = ((sums[2 * plane + p].toLong() and 0xffffffffL) / wt).toInt().coerceIn(0, 255)
                                 (r shl 16) or (g shl 8) or b
                             } else {
-                                val sx = (x / scale).coerceIn(0, w - 1)
-                                val sy = (gy / scale).coerceIn(0, h - 1)
-                                val by = (sy - baseY).coerceIn(0, base.size / w - 1)
-                                base[by * w + sx] and 0x00ffffff
+                                val sourceX = (x.toFloat() / scale).coerceIn(0f, (w - 1).toFloat())
+                                val sourceY = (gy.toFloat() / scale - baseY).coerceIn(0f, (base.size / w - 1).toFloat())
+                                bilinearSample(base, w, base.size / w, sourceX, sourceY)
                             }
                             row[at++] = (rgb shr 16).toByte()
                             row[at++] = (rgb shr 8).toByte()
@@ -248,6 +247,25 @@ internal object TiledMultiFrameSr {
 
     private fun frameWeight(shift: ShiftSet): Float =
         if (shift.score >= 0.999f) 1f else sqrt((shift.score.coerceAtLeast(0f) + 0.1f) / 1.1f).coerceIn(0.35f, 1f)
+
+    private fun bilinearSample(pixels: IntArray, width: Int, height: Int, x: Float, y: Float): Int {
+        val x0 = floor(x).toInt().coerceIn(0, width - 1)
+        val y0 = floor(y).toInt().coerceIn(0, height - 1)
+        val x1 = min(x0 + 1, width - 1)
+        val y1 = min(y0 + 1, height - 1)
+        val fx = x - x0
+        val fy = y - y0
+        val p00 = pixels[y0 * width + x0]
+        val p10 = pixels[y0 * width + x1]
+        val p01 = pixels[y1 * width + x0]
+        val p11 = pixels[y1 * width + x1]
+        fun channel(shift: Int): Int {
+            val top = ((p00 shr shift) and 255) * (1f - fx) + ((p10 shr shift) and 255) * fx
+            val bottom = ((p01 shr shift) and 255) * (1f - fx) + ((p11 shr shift) and 255) * fx
+            return (top * (1f - fy) + bottom * fy).roundToInt().coerceIn(0, 255)
+        }
+        return (channel(16) shl 16) or (channel(8) shl 8) or channel(0)
+    }
 
     private fun splat(
         pixels: IntArray, sw: Int, sh: Int, sourceY: Int, bandY: Int, bandH: Int,
