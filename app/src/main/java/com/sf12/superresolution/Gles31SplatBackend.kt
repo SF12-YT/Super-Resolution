@@ -89,23 +89,31 @@ internal class Gles31SplatBackend private constructor() : Closeable {
             "Source tile exceeds this GPU's maximum texture dimensions."
         }
         GLES31.glBindTexture(GLES31.GL_TEXTURE_2D, texture)
+        checkGl("GPU texture bind")
         GLES31.glTexParameteri(GLES31.GL_TEXTURE_2D, GLES31.GL_TEXTURE_MIN_FILTER, GLES31.GL_NEAREST)
         GLES31.glTexParameteri(GLES31.GL_TEXTURE_2D, GLES31.GL_TEXTURE_MAG_FILTER, GLES31.GL_NEAREST)
         GLES31.glTexParameteri(GLES31.GL_TEXTURE_2D, GLES31.GL_TEXTURE_WRAP_S, GLES31.GL_CLAMP_TO_EDGE)
         GLES31.glTexParameteri(GLES31.GL_TEXTURE_2D, GLES31.GL_TEXTURE_WRAP_T, GLES31.GL_CLAMP_TO_EDGE)
+        checkGl("GPU texture parameters")
         GLUtils.texImage2D(GLES31.GL_TEXTURE_2D, 0, bitmap, 0)
+        checkGl("GPU source texture upload")
         GLES31.glBindImageTexture(0, texture, 0, false, 0, GLES31.GL_READ_ONLY, GLES31.GL_RGBA8)
+        checkGl("GPU image binding")
         GLES31.glUseProgram(program)
+        checkGl("GPU compute program binding")
         GLES31.glUniform1i(uScale, scale)
         GLES31.glUniform1i(uSourceY, sourceY)
         GLES31.glUniform1i(uBandY, bandY)
         GLES31.glUniform1f(uDx, dx)
         GLES31.glUniform1f(uDy, dy)
         GLES31.glUniform1f(uFrameWeight, frameWeight)
+        checkGl("GPU compute uniform upload")
         GLES31.glDispatchCompute(ceil(bitmap.width / 8.0).toInt(), ceil(bitmap.height / 8.0).toInt(), 1)
+        checkGl("GPU compute dispatch")
         GLES31.glMemoryBarrier(GLES31.GL_SHADER_STORAGE_BARRIER_BIT)
+        checkGl("GPU accumulation memory barrier")
         GLES31.glBindTexture(GLES31.GL_TEXTURE_2D, 0)
-        checkGl("GPU frame accumulation")
+        checkGl("GPU texture unbind")
     }
 
     fun readAccumulation(): IntArray {
