@@ -177,7 +177,7 @@ internal object AdaptiveGatherReconstruction {
                 for (ky in 0..2) {
                     val sampleY = localCenterY + ky - 1
                     if (sampleY !in 0 until sourceHeight) continue
-                    val offsetY = (sourceRegionY + sampleY).toFloat() - sourceY
+                    val offsetY = (sourceRegionY + sampleY).toFloat() - (referenceY + motionValues[1])
                     for (kx in 0..2) {
                         val sampleX = centerX + kx - 1
                         if (sampleX !in 0 until sourceWidth) continue

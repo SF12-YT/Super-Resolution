@@ -24,7 +24,8 @@ internal data class BackProjectionFrame(
  * isolated ringing without blurring the reconstructed image itself.
  */
 internal object RobustBackProjection {
-    private val neighborOffsets = intArrayOf(-1, 1, -1000000, 1000000)
+    private val neighborDx = intArrayOf(-1, 1, 0, 0)
+    private val neighborDy = intArrayOf(0, 0, -1, 1)
     private val srgbToLinear = FloatArray(256) { value ->
         val channel = value / 255f
         if (channel <= 0.04045f) channel / 12.92f
@@ -120,18 +121,9 @@ internal object RobustBackProjection {
                     var smoothR = ownR
                     var smoothG = ownG
                     var smoothB = ownB
-                    for (offset in neighborOffsets) {
-                        val nx = when (offset) {
-                            -1 -> x - 1
-                            1 -> x + 1
-                            -1000000 -> x
-                            else -> x
-                        }
-                        val ny = when (offset) {
-                            -1, 1 -> y
-                            -1000000 -> y - 1
-                            else -> y + 1
-                        }
+                    for (neighborIndex in neighborDx.indices) {
+                        val nx = x + neighborDx[neighborIndex]
+                        val ny = y + neighborDy[neighborIndex]
                         if (nx !in 0 until outputWidth || ny !in 0 until bandHeight) continue
                         val neighbor = ny * outputWidth + nx
                         val neighborWeight = corrections[3 * plane + neighbor]
