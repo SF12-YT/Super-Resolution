@@ -23,33 +23,78 @@ internal class SrMotionField(
     private val rows: Int,
     dxPreview: FloatArray,
     dyPreview: FloatArray,
-    confidenceValues: FloatArray
+    confidenceValues: FloatArray,
+    private val m00: Float = 1f,
+    private val m01: Float = 0f,
+    private val m02: Float = 0f,
+    private val m10: Float = 0f,
+    private val m11: Float = 1f,
+    private val m12: Float = 0f
 ) {
-    private val dx = FloatArray(dxPreview.size) { dxPreview[it] * sourceWidth / previewWidth.toFloat() }
-    private val dy = FloatArray(dyPreview.size) { dyPreview[it] * sourceHeight / previewHeight.toFloat() }
+    // Local residual flow is measured in the globally aligned preview image.
+    private val residualX = dxPreview.copyOf()
+    private val residualY = dyPreview.copyOf()
     private val confidence = confidenceValues.copyOf()
 
-    val minDx = dx.minOrNull() ?: 0f
-    val maxDx = dx.maxOrNull() ?: 0f
-    val minDy = dy.minOrNull() ?: 0f
-    val maxDy = dy.maxOrNull() ?: 0f
+    val minDx: Float
+    val maxDx: Float
+    val minDy: Float
+    val maxDy: Float
     val averageConfidence = if (confidence.isNotEmpty()) confidence.average().toFloat() else 0f
+
+    init {
+        require(columns > 0 && rows > 0)
+        require(residualX.size == columns * rows && residualY.size == columns * rows)
+        require(confidence.size == columns * rows)
+        var lowX = Float.POSITIVE_INFINITY
+        var highX = Float.NEGATIVE_INFINITY
+        var lowY = Float.POSITIVE_INFINITY
+        var highY = Float.NEGATIVE_INFINITY
+
+        fun include(px: Float, py: Float) {
+            val rx = localSample(residualX, px, py)
+            val ry = localSample(residualY, px, py)
+            val mappedX = m00 * (px + rx) + m01 * (py + ry) + m02
+            val mappedY = m10 * (px + rx) + m11 * (py + ry) + m12
+            val dx = (mappedX - px) * sourceWidth / previewWidth.toFloat()
+            val dy = (mappedY - py) * sourceHeight / previewHeight.toFloat()
+            lowX = min(lowX, dx)
+            highX = max(highX, dx)
+            lowY = min(lowY, dy)
+            highY = max(highY, dy)
+        }
+
+        for (gy in 0 until rows) {
+            for (gx in 0 until columns) {
+                include(originX + gx * spacingX, originY + gy * spacingY)
+            }
+        }
+        // Include image corners as affine displacement extrema can occur there.
+        include(0f, 0f)
+        include((previewWidth - 1f).coerceAtLeast(0f), 0f)
+        include(0f, (previewHeight - 1f).coerceAtLeast(0f))
+        include((previewWidth - 1f).coerceAtLeast(0f), (previewHeight - 1f).coerceAtLeast(0f))
+        minDx = if (lowX.isFinite()) lowX else 0f
+        maxDx = if (highX.isFinite()) highX else 0f
+        minDy = if (lowY.isFinite()) lowY else 0f
+        maxDy = if (highY.isFinite()) highY else 0f
+    }
 
     fun sampleInto(referenceX: Float, referenceY: Float, destination: FloatArray) {
         require(destination.size >= 3)
         val previewX = referenceX * (previewWidth - 1f) / max(1f, sourceWidth - 1f)
         val previewY = referenceY * (previewHeight - 1f) / max(1f, sourceHeight - 1f)
-        val gridX = if (columns > 1) ((previewX - originX) / spacingX).coerceIn(0f, (columns - 1).toFloat()) else 0f
-        val gridY = if (rows > 1) ((previewY - originY) / spacingY).coerceIn(0f, (rows - 1).toFloat()) else 0f
-        val x0 = floor(gridX).toInt()
-        val y0 = floor(gridY).toInt()
-        val x1 = min(x0 + 1, columns - 1)
-        val y1 = min(y0 + 1, rows - 1)
-        val fx = gridX - x0
-        val fy = gridY - y0
-        destination[0] = interpolate(dx, x0, y0, x1, y1, fx, fy)
-        destination[1] = interpolate(dy, x0, y0, x1, y1, fx, fy)
-        destination[2] = interpolate(confidence, x0, y0, x1, y1, fx, fy).coerceIn(0.1f, 1f)
+        val localX = localSample(residualX, previewX, previewY)
+        val localY = localSample(residualY, previewX, previewY)
+        val alignedX = previewX + localX
+        val alignedY = previewY + localY
+
+        // Compose reference -> aligned preview flow -> original source frame.
+        val mappedX = m00 * alignedX + m01 * alignedY + m02
+        val mappedY = m10 * alignedX + m11 * alignedY + m12
+        destination[0] = (mappedX - previewX) * sourceWidth / previewWidth.toFloat()
+        destination[1] = (mappedY - previewY) * sourceHeight / previewHeight.toFloat()
+        destination[2] = localSample(confidence, previewX, previewY).coerceIn(0f, 1f)
     }
 
     fun sample(referenceX: Float, referenceY: Float): SrMotionSample {
@@ -58,18 +103,22 @@ internal class SrMotionField(
         return SrMotionSample(values[0], values[1], values[2])
     }
 
-    private fun interpolate(
-        values: FloatArray,
-        x0: Int,
-        y0: Int,
-        x1: Int,
-        y1: Int,
-        fx: Float,
-        fy: Float
-    ): Float {
-        val a = values[y0 * columns + x0] * (1f - fx) + values[y0 * columns + x1] * fx
-        val b = values[y1 * columns + x0] * (1f - fx) + values[y1 * columns + x1] * fx
-        return a * (1f - fy) + b * fy
+    private fun localSample(values: FloatArray, previewX: Float, previewY: Float): Float {
+        val gridX = if (columns > 1) {
+            ((previewX - originX) / spacingX).coerceIn(0f, (columns - 1).toFloat())
+        } else 0f
+        val gridY = if (rows > 1) {
+            ((previewY - originY) / spacingY).coerceIn(0f, (rows - 1).toFloat())
+        } else 0f
+        val x0 = floor(gridX).toInt()
+        val y0 = floor(gridY).toInt()
+        val x1 = min(x0 + 1, columns - 1)
+        val y1 = min(y0 + 1, rows - 1)
+        val fx = gridX - x0
+        val fy = gridY - y0
+        val top = values[y0 * columns + x0] * (1f - fx) + values[y0 * columns + x1] * fx
+        val bottom = values[y1 * columns + x0] * (1f - fx) + values[y1 * columns + x1] * fx
+        return top * (1f - fy) + bottom * fy
     }
 
     companion object {
@@ -81,7 +130,6 @@ internal class SrMotionField(
             )
     }
 }
-
 /**
  * Coarse-to-fine global registration followed by an overlapping grid of local
  * patch matches. Motion is stored as reference-to-source displacement.

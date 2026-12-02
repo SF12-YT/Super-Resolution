@@ -24,7 +24,7 @@ internal data class SrFrame(
     val uri: Uri, val rawWidth: Int, val rawHeight: Int, val orientation: Int,
     val width: Int, val height: Int, val thumbnail: Bitmap
 )
-internal data class SrShift(val dx: Float, val dy: Float, val score: Float, val accepted: Boolean)
+internal data class SrShift(val dx: Float, val dy: Float, val score: Float, val accepted: Boolean, val rotationDegrees: Float = 0f, val scale: Float = 1f, val localConfidence: Float = 1f, val inliers: Int = 0)
 internal data class SrSummary(val width: Int, val height: Int, val accepted: Int, val total: Int, val reference: Int, val shifts: List<SrShift>, val backend: String)
 
 internal object TiledMultiFrameSr {
@@ -40,7 +40,7 @@ internal object TiledMultiFrameSr {
         val oh = Math.multiplyExact(h, scale)
 
         progress("Finding the sharpest reference and aligning the burst…")
-        val alignments = analyse(resolver, frames)
+        val alignments = analyse(resolver, frames, progress)
         val accepted = alignments.indices.filter { alignments[it].accepted }
         require(accepted.size >= 2) { "Only ${accepted.size} frames aligned reliably. Try a steadier burst." }
 
@@ -102,8 +102,8 @@ internal object TiledMultiFrameSr {
 
                     for (i in processingOrder) {
                         val shift = alignments[i]
-                        val minimumMotionY = if (useGather) shift.motion.minDy else shift.dy
-                        val maximumMotionY = if (useGather) shift.motion.maxDy else shift.dy
+                        val minimumMotionY = shift.motion.minDy
+                        val maximumMotionY = shift.motion.maxDy
                         val sy0 = (floor((bandY - 1f) / scale + minimumMotionY).toInt() - 2).coerceIn(0, h - 1)
                         val sy1 = (ceil((bandY + bandH).toFloat() / scale + maximumMotionY).toInt() + 2).coerceIn(sy0 + 1, h)
                         val region = decodeBand(handles[i], sy0, sy1)
@@ -133,7 +133,7 @@ internal object TiledMultiFrameSr {
                             )
                         } else {
                             splat(input, region.width, region.height, sy0, bandY, bandH, ow, scale,
-                                shift.dx, shift.dy, frameWeight(shift), cpuSums!!)
+                                shift.motion, frameWeight(shift), cpuSums!!)
                         }
                         if (i in backProjectionIndices) {
                             backProjectionFrames += BackProjectionFrame(
@@ -215,7 +215,7 @@ internal object TiledMultiFrameSr {
                 encoder.close()
             }
             return SrSummary(ow, oh, accepted.size, frames.size, alignments.first().referenceIndex, alignments.map {
-                SrShift(it.dx, it.dy, it.score, it.accepted)
+                SrShift(it.dx, it.dy, it.score, it.accepted, it.rotationDegrees, it.scale, it.localConfidence, it.inliers)
             }, backendName)
         } finally {
             handles.asReversed().forEach { runCatching { it.close() } }
@@ -229,11 +229,15 @@ internal object TiledMultiFrameSr {
         val dy: Float,
         val score: Float,
         val accepted: Boolean,
-        val motion: SrMotionField
+        val motion: SrMotionField,
+        val rotationDegrees: Float = 0f,
+        val scale: Float = 1f,
+        val localConfidence: Float = 1f,
+        val inliers: Int = 0
     )
     private data class Preview(val gray: FloatArray, val width: Int, val height: Int, val sharpness: Float)
 
-    private fun analyse(resolver: ContentResolver, frames: List<SrFrame>): List<ShiftSet> {
+    private fun analyse(resolver: ContentResolver, frames: List<SrFrame>, progress: (String) -> Unit): List<ShiftSet> {
         var refIndex = 0
         var ref: Preview? = null
         frames.forEachIndexed { i, frame ->
@@ -261,16 +265,23 @@ internal object TiledMultiFrameSr {
                         SrMotionField.identity(frame.width, frame.height, reference.width, reference.height)
                     )
                 } else {
-                    val estimate = HierarchicalTileAligner.estimate(
+                    progress("Aligning frame " + (i + 1) + "/" + frames.size + " · ORB/RANSAC + ECC + DIS flow…")
+                    val estimate = OpenCvBurstAligner.estimate(
                         reference.gray, candidate.gray, candidate.width, candidate.height,
                         frame.width, frame.height
                     )
-                    val dx = estimate.dx * frame.width / candidate.width
-                    val dy = estimate.dy * frame.height / candidate.height
-                    val accepted = estimate.score >= 0.10f &&
-                        abs(estimate.dx) <= 24f && abs(estimate.dy) <= 24f &&
-                        candidate.sharpness > 0f
-                    ShiftSet(refIndex, dx, dy, estimate.score, accepted, estimate.field)
+                    val accepted = (estimate.score >= 0.10f || estimate.inliers >= 6) &&
+                        estimate.rotationDegrees.isFinite() &&
+                        abs(estimate.rotationDegrees) <= 25f &&
+                        estimate.scale in 0.82f..1.18f &&
+                        abs(estimate.dx) <= frame.width * 0.18f &&
+                        abs(estimate.dy) <= frame.height * 0.18f &&
+                        candidate.sharpness > 0f &&
+                        estimate.field.averageConfidence >= 0.08f
+                    ShiftSet(
+                        refIndex, estimate.dx, estimate.dy, estimate.score, accepted, estimate.field,
+                        estimate.rotationDegrees, estimate.scale, estimate.field.averageConfidence, estimate.inliers
+                    )
                 }
             }
         }
@@ -345,8 +356,12 @@ internal object TiledMultiFrameSr {
             by + sub(score(bx, by - 1), best, score(bx, by + 1)), best.toFloat())
     }
 
-    private fun frameWeight(shift: ShiftSet): Float =
-        if (shift.score >= 0.999f) 1f else sqrt((shift.score.coerceAtLeast(0f) + 0.1f) / 1.1f).coerceIn(0.35f, 1f)
+    private fun frameWeight(shift: ShiftSet): Float {
+        if (shift.score >= 0.999f && shift.localConfidence >= 0.999f) return 1f
+        val photometric = sqrt((shift.score.coerceAtLeast(0f) + 0.1f) / 1.1f).coerceIn(0.25f, 1f)
+        val registration = sqrt((0.15f + 0.85f * shift.localConfidence).coerceIn(0.15f, 1f))
+        return (photometric * registration).coerceIn(0.15f, 1f)
+    }
 
     private fun bilinearSample(pixels: IntArray, width: Int, height: Int, x: Float, y: Float): Int {
         val x0 = floor(x).toInt().coerceIn(0, width - 1)
@@ -369,19 +384,40 @@ internal object TiledMultiFrameSr {
 
     private fun splat(
         pixels: IntArray, sw: Int, sh: Int, sourceY: Int, bandY: Int, bandH: Int,
-        ow: Int, scale: Int, dx: Float, dy: Float, frameWeight: Float, sums: IntArray
+        ow: Int, scale: Int, motion: SrMotionField, frameWeight: Float, sums: IntArray
     ) {
         val plane = ow * bandH
+        val mapped = FloatArray(3)
         for (y in 0 until sh) for (x in 0 until sw) {
+            val sourceX = x.toFloat()
+            val absoluteSourceY = (sourceY + y).toFloat()
+            var referenceX = sourceX
+            var referenceY = absoluteSourceY
+
+            // Invert the reference-to-source global+local mapping.
+            repeat(5) {
+                motion.sampleInto(referenceX, referenceY, mapped)
+                referenceX = sourceX - mapped[0]
+                referenceY = absoluteSourceY - mapped[1]
+            }
+            motion.sampleInto(referenceX, referenceY, mapped)
+            if (referenceX !in 0f..(motion.sourceWidth - 1f) ||
+                referenceY !in 0f..(motion.sourceHeight - 1f)) continue
+
             val c = pixels[y * sw + x]
-            val px = (x - dx) * scale
-            val py = (sourceY + y - dy) * scale - bandY
-            val ix = floor(px).toInt(); val iy = floor(py).toInt()
-            val fx = px - ix; val fy = py - iy
+            val px = referenceX * scale
+            val py = referenceY * scale - bandY
+            val ix = floor(px).toInt()
+            val iy = floor(py).toInt()
+            val fx = px - ix
+            val fy = py - iy
+            val confidenceWeight = (frameWeight * mapped[2]).coerceAtLeast(0f)
             for (oy in 0..1) for (ox in 0..1) {
-                val tx = ix + ox; val ty = iy + oy
+                val tx = ix + ox
+                val ty = iy + oy
                 if (tx !in 0 until ow || ty !in 0 until bandH) continue
-                val wt = (if (ox == 0) 1f - fx else fx) * (if (oy == 0) 1f - fy else fy) * frameWeight
+                val wt = (if (ox == 0) 1f - fx else fx) *
+                    (if (oy == 0) 1f - fy else fy) * confidenceWeight
                 if (wt <= 0f) continue
                 val p = ty * ow + tx
                 sums[p] += (((c shr 16) and 255) * wt * 65536f).roundToInt()

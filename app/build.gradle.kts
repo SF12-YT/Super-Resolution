@@ -10,8 +10,8 @@ android {
         applicationId = "com.sf12.superresolution"
         minSdk = 26
         targetSdk = 35
-        versionCode = 3
-        versionName = "0.4.0-dev"
+        versionCode = 4
+        versionName = "0.5.0-dev"
     }
     buildTypes { release { isMinifyEnabled = false } }
     buildFeatures { compose = true }
@@ -29,5 +29,6 @@ dependencies {
     implementation("androidx.compose.material3:material3")
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.7")
     implementation("androidx.exifinterface:exifinterface:1.3.7")
+    implementation("org.opencv:opencv:4.13.0")
     debugImplementation("androidx.compose.ui:ui-tooling")
 }

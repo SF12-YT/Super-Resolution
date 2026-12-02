@@ -145,7 +145,11 @@ class MainActivity : ComponentActivity() {
                             }
                         }
                     }
-                    status = "Saved PNG · ${summary.width} × ${summary.height} · ${summary.accepted}/${summary.total} frames aligned · reference frame ${summary.reference + 1} · ${summary.backend}"
+                    val reliable = summary.shifts.filter { it.accepted }
+                    val meanRotation = if (reliable.isEmpty()) 0f else reliable.map { it.rotationDegrees }.average().toFloat()
+                    val meanScale = if (reliable.isEmpty()) 1f else reliable.map { it.scale }.average().toFloat()
+                    val meanConfidence = if (reliable.isEmpty()) 0f else reliable.map { it.localConfidence }.average().toFloat()
+                    status = "Saved PNG · ${summary.width} × ${summary.height} · ${summary.accepted}/${summary.total} aligned · reference ${summary.reference + 1} · rotation ${"%.2f".format(java.util.Locale.US, meanRotation)}° · scale ${"%.4f".format(java.util.Locale.US, meanScale)}× · flow confidence ${(meanConfidence * 100).toInt()}% · ${summary.backend}"
                 } catch (e: Exception) {
                     status = "Reconstruction failed: " + (e.message ?: "unknown error") + " · Any incomplete output file can be deleted."
                 } finally {
@@ -199,7 +203,7 @@ class MainActivity : ComponentActivity() {
                         shape = SegmentedButtonDefaults.itemShape(1, 2)
                     ) { Text("Scatter baseline") }
                 }
-                Text("Adaptive gather uses coarse-to-fine global alignment, a local tile-motion field, linear-light fusion and two robust back-projection passes. A small set of aligned source tiles is retained per output band for refinement.", style = MaterialTheme.typography.bodySmall)
+                Text("Registration uses ORB feature matches with RANSAC similarity estimation, multi-scale ECC refinement, then DIS dense optical flow with forward/backward and photometric confidence. Adaptive gather fuses only confidence-weighted aligned samples before robust back-projection.", style = MaterialTheme.typography.bodySmall)
                 Text("3× from a 4032 × 3024 source creates a 12096 × 9072 image. PNG output can be large; choose a destination with sufficient free space.", style = MaterialTheme.typography.bodySmall)
                 Button(
                     onClick = { saver.launch("super-resolution-${System.currentTimeMillis()}.png") },
@@ -209,7 +213,7 @@ class MainActivity : ComponentActivity() {
             }
             if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
             Text(status, style = MaterialTheme.typography.bodySmall)
-            Text("CPU performs hierarchical tile alignment and robust reconstruction. RAM use is bounded by 48-row output bands and a small refinement-frame cache. GPU compute remains disabled pending validation of the earlier OpenGL error on a physical device. Local motion estimation cannot fully correct large parallax, occlusion or independently moving objects.", style = MaterialTheme.typography.labelSmall)
+            Text("CPU performs ORB/RANSAC global similarity alignment, multi-scale ECC refinement, DIS local flow and robust reconstruction. RAM use is bounded by 48-row output bands and a small refinement-frame cache. GPU compute remains disabled pending on-device validation. Optical flow cannot fully correct large parallax, rolling shutter, occlusion or independently moving objects.", style = MaterialTheme.typography.labelSmall)
         }
     }
 }
