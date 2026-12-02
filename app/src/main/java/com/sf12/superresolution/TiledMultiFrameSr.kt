@@ -44,12 +44,10 @@ internal object TiledMultiFrameSr {
         val accepted = alignments.indices.filter { alignments[it].accepted }
         require(accepted.size >= 2) { "Only ${accepted.size} frames aligned reliably. Try a steadier burst." }
 
-        val gpuCandidate = Gles31SplatBackend.createOrNull()
-        val gpu = if (gpuCandidate != null && gpuCandidate.canHandleBand(ow, min(BAND_HEIGHT, oh))) gpuCandidate else {
-            runCatching { gpuCandidate?.close() }
-            null
-        }
-        val backendName = gpu?.description ?: "CPU tiled fallback"
+        // Keep reconstruction on the CPU while the GLES backend is under investigation.
+        // This prevents GPU errors from aborting a streamed PNG halfway through.
+        val gpu: Gles31SplatBackend? = null
+        val backendName = "CPU tiled reconstruction (GPU temporarily disabled)"
         progress("Alignment complete · $backendName")
         val handles = ArrayList<Handle>()
         try {
