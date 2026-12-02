@@ -356,8 +356,6 @@ internal object OpenCvBurstAligner {
         val confidence = FloatArray(columns * rows)
         val alignedBytes = ByteArray(width * height)
         alignedSource.get(0, 0, alignedBytes)
-        val hasFlow = forward.any { it != 0f } || backward.any { it != 0f }
-
         for (gy in 0 until rows) {
             val y = gy * (height - 1f) / (rows - 1)
             for (gx in 0 until columns) {
@@ -366,8 +364,8 @@ internal object OpenCvBurstAligner {
                 val pixel = y.roundToInt().coerceIn(0, height - 1) * width +
                     x.roundToInt().coerceIn(0, width - 1)
                 val offset = pixel * 2
-                val fx = if (hasFlow) forward[offset] else 0f
-                val fy = if (hasFlow) forward[offset + 1] else 0f
+                val fx = forward[offset]
+                val fy = forward[offset + 1]
                 dx[index] = fx
                 dy[index] = fy
 
@@ -378,11 +376,6 @@ internal object OpenCvBurstAligner {
                 if (qx !in 1f..(width - 2f) || qy !in 1f..(height - 2f) ||
                     sourceX !in 1f..(width - 2f) || sourceY !in 1f..(height - 2f)) {
                     confidence[index] = 0f
-                    continue
-                }
-
-                if (!hasFlow) {
-                    confidence[index] = 0.35f
                     continue
                 }
 

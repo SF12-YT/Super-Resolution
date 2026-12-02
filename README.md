@@ -40,7 +40,7 @@ Requires JDK 17, Android SDK platform 35 and Gradle 8.9.
 gradle --no-daemon :app:assembleDebug
 ```
 
-Debug APK: `app/build/outputs/apk/debug/app-debug.apk`.
+Debug APK: `app/build/outputs/apk/debug/app-debug.apk` (currently packaged for `arm64-v8a`, targeting the Galaxy S10e test device).
 
 ## Next engineering milestones
 
