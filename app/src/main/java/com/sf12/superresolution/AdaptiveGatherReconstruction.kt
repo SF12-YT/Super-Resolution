@@ -42,11 +42,11 @@ internal object AdaptiveGatherReconstruction {
     ): FloatArray {
         val stats = FloatArray(outputWidth * bandHeight * 4)
         IntStream.range(0, bandHeight).parallel().forEach { outputY ->
-            val referenceY = (bandY + outputY).toFloat() / scale
+            val referenceY = (bandY + outputY + 0.5f) / scale - 0.5f
             val localY = referenceY - regionY
             val centerY = referenceY.roundToInt() - regionY
             for (x in 0 until outputWidth) {
-                val referenceX = x.toFloat() / scale
+                val referenceX = (x + 0.5f) / scale - 0.5f
                 val color = sampleEncoded(pixels, width, height, referenceX, localY)
                 val base = (outputY * outputWidth + x) * 4
                 stats[base] = srgbToLinear[(color shr 16) and 255]
