@@ -91,6 +91,7 @@ class MainActivity : ComponentActivity() {
         var status by remember { mutableStateOf("Choose 2–50 photographs from the same short burst.") }
         var busy by remember { mutableStateOf(false) }
         var factor by remember { mutableIntStateOf(2) }
+        var reconstructionMode by remember { mutableStateOf(ReconstructionMode.ADAPTIVE_GATHER) }
 
         val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
             if (uris.isNotEmpty()) scope.launch {
@@ -134,11 +135,12 @@ class MainActivity : ComponentActivity() {
                 try {
                     val selected = frames
                     val scale = factor
+                    val selectedMode = reconstructionMode
                     val summary = withContext(Dispatchers.IO) {
                         val stream = contentResolver.openOutputStream(destination, "w")
                             ?: error("Could not create the selected output file.")
                         stream.use { output ->
-                            TiledMultiFrameSr.run(contentResolver, selected, scale, output) { message ->
+                            TiledMultiFrameSr.run(contentResolver, selected, scale, selectedMode, output) { message ->
                                 Handler(Looper.getMainLooper()).post { status = message }
                             }
                         }
@@ -184,6 +186,20 @@ class MainActivity : ComponentActivity() {
                     SegmentedButton(selected = factor == 2, onClick = { factor = 2 }, shape = SegmentedButtonDefaults.itemShape(0, 2)) { Text("2×") }
                     SegmentedButton(selected = factor == 3, onClick = { factor = 3 }, shape = SegmentedButtonDefaults.itemShape(1, 2)) { Text("3×") }
                 }
+                Text("Fusion method", style = MaterialTheme.typography.titleSmall)
+                SingleChoiceSegmentedButtonRow {
+                    SegmentedButton(
+                        selected = reconstructionMode == ReconstructionMode.ADAPTIVE_GATHER,
+                        onClick = { reconstructionMode = ReconstructionMode.ADAPTIVE_GATHER },
+                        shape = SegmentedButtonDefaults.itemShape(0, 2)
+                    ) { Text("Adaptive gather") }
+                    SegmentedButton(
+                        selected = reconstructionMode == ReconstructionMode.SCATTER_BASELINE,
+                        onClick = { reconstructionMode = ReconstructionMode.SCATTER_BASELINE },
+                        shape = SegmentedButtonDefaults.itemShape(1, 2)
+                    ) { Text("Scatter baseline") }
+                }
+                Text("Adaptive gather is an experimental 3×3 edge-aware RGB fusion method and is slower than the previous scatter baseline. Run both on the same burst to compare.", style = MaterialTheme.typography.bodySmall)
                 Text("3× from a 4032 × 3024 source creates a 12096 × 9072 image. PNG output can be large; choose a destination with sufficient free space.", style = MaterialTheme.typography.bodySmall)
                 Button(
                     onClick = { saver.launch("super-resolution-${System.currentTimeMillis()}.png") },
@@ -193,7 +209,7 @@ class MainActivity : ComponentActivity() {
             }
             if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
             Text(status, style = MaterialTheme.typography.bodySmall)
-            Text("Backend: automatic OpenGL ES 3.1 compute when supported, otherwise CPU tiled fallback. Full-resolution source images and the complete output are not held in RAM together. Alignment remains global translation-only; moving subjects, rotation and large camera movement can reduce quality.", style = MaterialTheme.typography.labelSmall)
+            Text("GPU compute remains temporarily disabled. Adaptive gather uses a 3×3 edge-adaptive kernel, linear-light RGB fusion and local consistency weighting. The scatter baseline preserves the previous method for comparison. Alignment is still global translation-only; rotation, parallax and complex local motion can reduce quality.", style = MaterialTheme.typography.labelSmall)
         }
     }
 }

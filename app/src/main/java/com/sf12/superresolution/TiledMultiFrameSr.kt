@@ -30,7 +30,7 @@ internal data class SrSummary(val width: Int, val height: Int, val accepted: Int
 internal object TiledMultiFrameSr {
     private const val BAND_HEIGHT = 48
 
-    fun run(resolver: ContentResolver, frames: List<SrFrame>, scale: Int, output: OutputStream, progress: (String) -> Unit): SrSummary {
+    fun run(resolver: ContentResolver, frames: List<SrFrame>, scale: Int, mode: ReconstructionMode, output: OutputStream, progress: (String) -> Unit): SrSummary {
         require(frames.size in 2..50) { "Select between 2 and 50 photographs." }
         require(scale == 2 || scale == 3) { "Choose 2x or 3x output." }
         val w = frames[0].width
@@ -45,9 +45,17 @@ internal object TiledMultiFrameSr {
         require(accepted.size >= 2) { "Only ${accepted.size} frames aligned reliably. Try a steadier burst." }
 
         // Keep reconstruction on the CPU while the GLES backend is under investigation.
-        // This prevents GPU errors from aborting a streamed PNG halfway through.
+        // The two CPU methods remain selectable so the output-centric gather can be compared
+        // against the previous scatter implementation on exactly the same input burst.
+        val useGather = mode == ReconstructionMode.ADAPTIVE_GATHER
         val gpu: Gles31SplatBackend? = null
-        val backendName = "CPU tiled reconstruction (GPU temporarily disabled)"
+        val backendName = if (useGather) {
+            "CPU · output-centric adaptive gather"
+        } else {
+            "CPU · original bilinear scatter baseline"
+        }
+        val processingOrder = listOf(alignments.first().referenceIndex) +
+            accepted.filter { it != alignments.first().referenceIndex }
         progress("Alignment complete · $backendName")
         val handles = ArrayList<Handle>()
         try {
@@ -65,7 +73,8 @@ internal object TiledMultiFrameSr {
             }
 
             val maxBandPixels = ow * min(BAND_HEIGHT, oh)
-            var cpuSums: IntArray? = if (gpu == null) IntArray(maxBandPixels * 4) else null
+            var cpuSums: IntArray? = if (gpu == null && !useGather) IntArray(maxBandPixels * 4) else null
+            var gatherSums: FloatArray? = if (gpu == null && useGather) FloatArray(maxBandPixels * 4) else null
             val encoder = StreamingPngEncoder(output, ow, oh)
             try {
                 var bandY = 0
@@ -74,36 +83,55 @@ internal object TiledMultiFrameSr {
                     val bandPixels = ow * bandH
                     if (gpu != null) {
                         gpu.beginBand(ow, bandH)
+                    } else if (useGather) {
+                        val sums = gatherSums!!
+                        if (sums.size < bandPixels * 4) gatherSums = FloatArray(bandPixels * 4) else sums.fill(0f)
                     } else {
                         val sums = cpuSums!!
-                        if (sums.size != bandPixels * 4) cpuSums = IntArray(bandPixels * 4) else sums.fill(0)
+                        if (sums.size < bandPixels * 4) cpuSums = IntArray(bandPixels * 4) else sums.fill(0)
                     }
                     var basePixels: IntArray? = null
                     var baseY = 0
+                    var referenceStats: FloatArray? = null
 
-                    for (i in accepted) {
+                    for (i in processingOrder) {
                         val shift = alignments[i]
                         val sy0 = (floor((bandY - 1f) / scale + shift.dy).toInt() - 2).coerceIn(0, h - 1)
                         val sy1 = (ceil((bandY + bandH).toFloat() / scale + shift.dy).toInt() + 2).coerceIn(sy0 + 1, h)
                         val region = decodeBand(handles[i], sy0, sy1)
+                        val input = IntArray(region.width * region.height)
+                        region.getPixels(input, 0, region.width, 0, 0, region.width, region.height)
+
                         if (i == alignments.first().referenceIndex) {
-                            val referencePixels = IntArray(region.width * region.height)
-                            region.getPixels(referencePixels, 0, region.width, 0, 0, region.width, region.height)
-                            basePixels = referencePixels
+                            basePixels = input
                             baseY = sy0
+                            if (useGather) {
+                                referenceStats = AdaptiveGatherReconstruction.buildReferenceStats(
+                                    input, region.width, region.height, sy0, bandY, bandH, ow, scale
+                                )
+                            }
                         }
+
                         if (gpu != null) {
                             gpu.accumulate(region, sy0, bandY, scale, shift.dx, shift.dy, frameWeight(shift))
+                        } else if (useGather) {
+                            AdaptiveGatherReconstruction.accumulateFrame(
+                                input, region.width, region.height, sy0, bandY, ow, bandH, scale,
+                                shift.dx, shift.dy, frameWeight(shift),
+                                i == alignments.first().referenceIndex,
+                                referenceStats ?: error("Reference statistics were not prepared."),
+                                gatherSums!!
+                            )
                         } else {
-                            val input = IntArray(region.width * region.height)
-                            region.getPixels(input, 0, region.width, 0, 0, region.width, region.height)
-                            splat(input, region.width, region.height, sy0, bandY, bandH, ow, scale, shift.dx, shift.dy, frameWeight(shift), cpuSums!!)
+                            splat(input, region.width, region.height, sy0, bandY, bandH, ow, scale,
+                                shift.dx, shift.dy, frameWeight(shift), cpuSums!!)
                         }
                         region.recycle()
                     }
 
                     val base = basePixels ?: error("Could not decode reference frame region.")
-                    val sums = gpu?.readAccumulation() ?: cpuSums!!
+                    val integerSums = if (useGather) null else gpu?.readAccumulation() ?: cpuSums!!
+                    val floatingSums = if (useGather) gatherSums!! else null
                     val row = ByteArray(ow * 3)
                     val plane = bandPixels
                     for (y in 0 until bandH) {
@@ -111,16 +139,32 @@ internal object TiledMultiFrameSr {
                         var at = 0
                         for (x in 0 until ow) {
                             val p = y * ow + x
-                            val wt = sums[3 * plane + p].toLong() and 0xffffffffL
-                            val rgb = if (wt > 0L) {
-                                val r = ((sums[p].toLong() and 0xffffffffL) / wt).toInt().coerceIn(0, 255)
-                                val g = ((sums[plane + p].toLong() and 0xffffffffL) / wt).toInt().coerceIn(0, 255)
-                                val b = ((sums[2 * plane + p].toLong() and 0xffffffffL) / wt).toInt().coerceIn(0, 255)
-                                (r shl 16) or (g shl 8) or b
+                            val rgb = if (useGather) {
+                                val sums = floatingSums!!
+                                val wt = sums[3 * plane + p]
+                                if (wt > 1e-8f) {
+                                    val r = AdaptiveGatherReconstruction.linearToSrgbByte(sums[p] / wt)
+                                    val g = AdaptiveGatherReconstruction.linearToSrgbByte(sums[plane + p] / wt)
+                                    val b = AdaptiveGatherReconstruction.linearToSrgbByte(sums[2 * plane + p] / wt)
+                                    (r shl 16) or (g shl 8) or b
+                                } else {
+                                    val sourceX = (x.toFloat() / scale).coerceIn(0f, (w - 1).toFloat())
+                                    val sourceY = (gy.toFloat() / scale - baseY).coerceIn(0f, (base.size / w - 1).toFloat())
+                                    bilinearSample(base, w, base.size / w, sourceX, sourceY)
+                                }
                             } else {
-                                val sourceX = (x.toFloat() / scale).coerceIn(0f, (w - 1).toFloat())
-                                val sourceY = (gy.toFloat() / scale - baseY).coerceIn(0f, (base.size / w - 1).toFloat())
-                                bilinearSample(base, w, base.size / w, sourceX, sourceY)
+                                val sums = integerSums!!
+                                val wt = sums[3 * plane + p].toLong() and 0xffffffffL
+                                if (wt > 0L) {
+                                    val r = ((sums[p].toLong() and 0xffffffffL) / wt).toInt().coerceIn(0, 255)
+                                    val g = ((sums[plane + p].toLong() and 0xffffffffL) / wt).toInt().coerceIn(0, 255)
+                                    val b = ((sums[2 * plane + p].toLong() and 0xffffffffL) / wt).toInt().coerceIn(0, 255)
+                                    (r shl 16) or (g shl 8) or b
+                                } else {
+                                    val sourceX = (x.toFloat() / scale).coerceIn(0f, (w - 1).toFloat())
+                                    val sourceY = (gy.toFloat() / scale - baseY).coerceIn(0f, (base.size / w - 1).toFloat())
+                                    bilinearSample(base, w, base.size / w, sourceX, sourceY)
+                                }
                             }
                             row[at++] = (rgb shr 16).toByte()
                             row[at++] = (rgb shr 8).toByte()

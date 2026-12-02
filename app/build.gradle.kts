@@ -10,8 +10,8 @@ android {
         applicationId = "com.sf12.superresolution"
         minSdk = 26
         targetSdk = 35
-        versionCode = 1
-        versionName = "0.2.0-dev"
+        versionCode = 2
+        versionName = "0.3.0-dev"
     }
     buildTypes { release { isMinifyEnabled = false } }
     buildFeatures { compose = true }
