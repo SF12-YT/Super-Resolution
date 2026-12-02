@@ -95,7 +95,7 @@ internal object AdaptiveGatherReconstruction {
         val plane = outputWidth * bandHeight
         IntStream.range(0, bandHeight).parallel().forEach { outputY ->
             val globalOutputY = bandY + outputY
-            val referenceY = globalOutputY.toFloat() / scale
+            val referenceY = (globalOutputY + 0.5f) / scale - 0.5f
             val sourceY = referenceY + dy
             val localSourceY = sourceY - sourceRegionY
             val centerY = localSourceY.roundToInt()
@@ -103,7 +103,7 @@ internal object AdaptiveGatherReconstruction {
             val sampleLumas = FloatArray(9)
 
             for (x in 0 until outputWidth) {
-                val referenceX = x.toFloat() / scale
+                val referenceX = (x + 0.5f) / scale - 0.5f
                 val sourceX = referenceX + dx
                 val centerX = sourceX.roundToInt()
 
