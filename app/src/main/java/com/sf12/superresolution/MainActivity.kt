@@ -92,6 +92,8 @@ class MainActivity : ComponentActivity() {
         var busy by remember { mutableStateOf(false) }
         var factor by remember { mutableIntStateOf(2) }
         var reconstructionMode by remember { mutableStateOf(ReconstructionMode.ADAPTIVE_GATHER) }
+        var alignmentReport by remember { mutableStateOf("") }
+        var regionalCoverageReport by remember { mutableStateOf("") }
 
         val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
             if (uris.isNotEmpty()) scope.launch {
@@ -118,6 +120,8 @@ class MainActivity : ComponentActivity() {
                         error("Images must have matching dimensions and orientation.")
                     }
                     frames = loaded
+                    alignmentReport = ""
+                    regionalCoverageReport = ""
                     status = loaded.size.toString() + " frames ready · " + loaded[0].width + " × " + loaded[0].height +
                         if (uris.size > 50) " · first 50 selected" else ""
                 } catch (e: Exception) {
@@ -150,6 +154,19 @@ class MainActivity : ComponentActivity() {
                     val meanScale = if (reliable.isEmpty()) 1f else reliable.map { it.scale }.average().toFloat()
                     val meanConfidence = if (reliable.isEmpty()) 0f else reliable.map { it.localConfidence }.average().toFloat()
                     status = "Saved PNG · ${summary.width} × ${summary.height} · ${summary.accepted}/${summary.total} aligned · reference ${summary.reference + 1} · rotation ${"%.2f".format(java.util.Locale.US, meanRotation)}° · scale ${"%.4f".format(java.util.Locale.US, meanScale)}× · flow confidence ${(meanConfidence * 100).toInt()}% · subpixel phases ${summary.subpixelPhasesCovered}/${summary.subpixelPhaseCount} · ${summary.backend}"
+                    alignmentReport = summary.shifts.mapIndexed { index, shift ->
+                        "F${index + 1} ${if (shift.accepted) "OK" else "REJECT"}  " +
+                            "dx=${"%.2f".format(java.util.Locale.US, shift.dx)} px  " +
+                            "dy=${"%.2f".format(java.util.Locale.US, shift.dy)} px  " +
+                            "score=${"%.3f".format(java.util.Locale.US, shift.score)}  " +
+                            "inliers=${shift.inliers}  " +
+                            "flow=${(shift.localConfidence * 100).toInt()}%"
+                    }.joinToString("\n")
+                    regionalCoverageReport =
+                        "4×4 tiles; unique phase bins out of ${summary.subpixelPhaseCount}:\n" +
+                            summary.regionalPhaseCoverage.chunked(4).joinToString("\n") { row ->
+                                row.joinToString("  ") { it.toString() }
+                            }
                 } catch (e: Exception) {
                     status = "Reconstruction failed: " + (e.message ?: "unknown error") + " · Any incomplete output file can be deleted."
                 } finally {
@@ -207,7 +224,10 @@ class MainActivity : ComponentActivity() {
                     when (reconstructionMode) {
                         ReconstructionMode.REFERENCE_ONLY -> "Bilinear upscale of the sharpest single frame. No burst fusion; this is the baseline."
                         ReconstructionMode.GLOBAL_ONLY -> "ORB/RANSAC + ECC global alignment with the same adaptive gather and back-projection as the full path. Dense DIS flow is disabled."
-                        ReconstructionMode.ADAPTIVE_GATHER -> "Full ORB/ECC/DIS alignment, adaptive gather fusion and robust back-projection."
+                        ReconstructionMode.ADAPTIVE_GATHER -> "Full ORB/ECC/DIS alignment, adaptive gather fusion and the baseline four-frame, two-pass robust back-projection."
+                        ReconstructionMode.UPSCALED_ALIGNMENT -> "Same reconstruction as adaptive gather, but ORB/ECC/DIS registration runs on a 2× bilinear working preview with a denser local-motion grid. Fusion still reads only original-resolution source pixels."
+                        ReconstructionMode.EXTENDED_BACK_PROJECTION -> "Adaptive gather builds the high-resolution initial estimate, then up to eight selected original frames drive three robust residual back-projection passes."
+                        ReconstructionMode.UPSCALED_ALIGNMENT_BACK_PROJECTION -> "Combines the 2× registration working grid with the high-resolution gather initial estimate and up to eight original frames in three robust refinement passes."
                         ReconstructionMode.LANCZOS3_FUSION -> "Full ORB/ECC/DIS alignment, 6-tap Lanczos-3 resampling of each registered RGB frame, then confidence-weighted fusion. Back-projection is disabled so this remains an independent comparison baseline."
                         ReconstructionMode.SCATTER_BASELINE -> "Full ORB/ECC/DIS alignment with corrected pixel-centre scatter mapping."
                     },
@@ -221,6 +241,14 @@ class MainActivity : ComponentActivity() {
                 ) { Text(if (busy) "Processing…" else "Reconstruct and save PNG") }
             }
             if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
+            if (regionalCoverageReport.isNotBlank()) {
+                Text("Regional subpixel phase coverage", style = MaterialTheme.typography.titleSmall)
+                Text(regionalCoverageReport, style = MaterialTheme.typography.bodySmall)
+            }
+            if (alignmentReport.isNotBlank()) {
+                Text("Per-frame alignment (source-pixel shifts)", style = MaterialTheme.typography.titleSmall)
+                Text(alignmentReport, style = MaterialTheme.typography.bodySmall)
+            }
             Text(status, style = MaterialTheme.typography.bodySmall)
             Text("CPU performs ORB/RANSAC, multi-scale ECC and DIS registration. Adaptive gather uses OpenGL ES 3.1 compute when supported, with CPU fallback and CPU back-projection. Lanczos-3 fusion is a separate CPU RGB resampling/fusion baseline and deliberately omits back-projection. RAM use is bounded by 48-row output bands. Optical flow cannot fully correct large parallax, rolling shutter, occlusion or independently moving objects.", style = MaterialTheme.typography.labelSmall)
         }
