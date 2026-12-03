@@ -140,11 +140,18 @@ internal object TiledMultiFrameSr {
                         val sy0 = (floor((bandY - 1f) / scale + minimumMotionY).toInt() - 2).coerceIn(0, h - 1)
                         val sy1 = (ceil((bandY + bandH).toFloat() / scale + maximumMotionY).toInt() + 2).coerceIn(sy0 + 1, h)
                         val region = decodeBand(handles[i], sy0, sy1)
-                        val input = IntArray(region.width * region.height)
-                        region.getPixels(input, 0, region.width, 0, 0, region.width, region.height)
+                        // The GPU gather consumes the Bitmap directly. Only materialise
+                        // a CPU pixel array for the reference fallback and frames retained
+                        // by CPU back-projection, rather than copying every imported frame.
+                        val needsCpuPixels = gpu == null || i == referenceIndex || i in backProjectionIndices
+                        val input = if (needsCpuPixels) {
+                            IntArray(region.width * region.height).also {
+                                region.getPixels(it, 0, region.width, 0, 0, region.width, region.height)
+                            }
+                        } else null
 
-                        if (i == alignments.first().referenceIndex) {
-                            basePixels = input
+                        if (i == referenceIndex) {
+                            basePixels = input ?: error("Reference pixels were not retained.")
                             baseY = sy0
                             if (useGather) {
                                 if (gpu != null) {
@@ -168,7 +175,7 @@ internal object TiledMultiFrameSr {
                             )
                         } else if (useGather) {
                             AdaptiveGatherReconstruction.accumulateFrame(
-                                input, region.width, region.height, sy0, bandY, ow, bandH, scale,
+                                input ?: error("CPU gather pixels were not decoded."), region.width, region.height, sy0, bandY, ow, bandH, scale,
                                 shift.dx, shift.dy, frameWeight(shift),
                                 i == alignments.first().referenceIndex,
                                 referenceStats ?: error("Reference statistics were not prepared."),
@@ -176,12 +183,12 @@ internal object TiledMultiFrameSr {
                                 shift.motion
                             )
                         } else {
-                            splat(input, region.width, region.height, sy0, bandY, bandH, ow, scale,
+                            splat(input ?: error("CPU scatter pixels were not decoded."), region.width, region.height, sy0, bandY, bandH, ow, scale,
                                 shift.motion, frameWeight(shift), cpuSums!!)
                         }
                         if (i in backProjectionIndices) {
                             backProjectionFrames += BackProjectionFrame(
-                                input, region.width, region.height, sy0, shift.motion, frameWeight(shift)
+                                input ?: error("Back-projection pixels were not retained."), region.width, region.height, sy0, shift.motion, frameWeight(shift)
                             )
                         }
                         region.recycle()
