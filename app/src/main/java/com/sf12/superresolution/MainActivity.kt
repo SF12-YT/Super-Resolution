@@ -149,7 +149,7 @@ class MainActivity : ComponentActivity() {
                     val meanRotation = if (reliable.isEmpty()) 0f else reliable.map { it.rotationDegrees }.average().toFloat()
                     val meanScale = if (reliable.isEmpty()) 1f else reliable.map { it.scale }.average().toFloat()
                     val meanConfidence = if (reliable.isEmpty()) 0f else reliable.map { it.localConfidence }.average().toFloat()
-                    status = "Saved PNG · ${summary.width} × ${summary.height} · ${summary.accepted}/${summary.total} aligned · reference ${summary.reference + 1} · rotation ${"%.2f".format(java.util.Locale.US, meanRotation)}° · scale ${"%.4f".format(java.util.Locale.US, meanScale)}× · flow confidence ${(meanConfidence * 100).toInt()}% · ${summary.backend}"
+                    status = "Saved PNG · ${summary.width} × ${summary.height} · ${summary.accepted}/${summary.total} aligned · reference ${summary.reference + 1} · rotation ${"%.2f".format(java.util.Locale.US, meanRotation)}° · scale ${"%.4f".format(java.util.Locale.US, meanScale)}× · flow confidence ${(meanConfidence * 100).toInt()}% · subpixel phases ${summary.subpixelPhasesCovered}/${summary.subpixelPhaseCount} · ${summary.backend}"
                 } catch (e: Exception) {
                     status = "Reconstruction failed: " + (e.message ?: "unknown error") + " · Any incomplete output file can be deleted."
                 } finally {
