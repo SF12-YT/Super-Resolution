@@ -57,7 +57,8 @@ internal object OpenCvBurstAligner {
         width: Int,
         height: Int,
         sourceWidth: Int,
-        sourceHeight: Int
+        sourceHeight: Int,
+        denseFlow: Boolean = true
     ): Result {
         require(reference.size == width * height && source.size == width * height)
         ensureOpenCv()
@@ -116,14 +117,22 @@ internal object OpenCvBurstAligner {
                 score = runCatching { Video.computeECC(referenceMat, aligned).toFloat() }
                     .getOrDefault(0f).takeIf { it.isFinite() } ?: 0f
 
-                val flow = calculateDenseFlow(referenceMat, aligned, forward, backward)
-                val grid = buildResidualGrid(
-                    referenceBytes, aligned, flow.first, flow.second,
-                    matrix, width, height
-                )
-                flowX = grid.first
-                flowY = grid.second
-                confidence = grid.third
+                if (denseFlow) {
+                    val flow = calculateDenseFlow(referenceMat, aligned, forward, backward)
+                    val grid = buildResidualGrid(
+                        referenceBytes, aligned, flow.first, flow.second,
+                        matrix, width, height
+                    )
+                    flowX = grid.first
+                    flowY = grid.second
+                    confidence = grid.third
+                } else {
+                    val columns = max(2, min(40, (width - 1) / FLOW_GRID_STEP + 1))
+                    val rows = max(2, min(30, (height - 1) / FLOW_GRID_STEP + 1))
+                    flowX = FloatArray(columns * rows)
+                    flowY = FloatArray(columns * rows)
+                    confidence = FloatArray(columns * rows) { 1f }
+                }
             } finally {
                 warp.release()
                 aligned.release()
