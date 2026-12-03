@@ -150,7 +150,8 @@ internal object TiledMultiFrameSr {
                             gpu.accumulateFrame(
                                 region, sy0, bandY, scale, w, h, frameWeight(shift),
                                 i == referenceIndex, shift.motion.toGpuGrid(),
-                                shift.motion.gpuGridColumns, shift.motion.gpuGridRows
+                                shift.motion.gpuGridColumns, shift.motion.gpuGridRows,
+                                shift.motion.gpuPreviewWidth, shift.motion.gpuPreviewHeight
                             )
                         } else if (useGather) {
                             AdaptiveGatherReconstruction.accumulateFrame(
