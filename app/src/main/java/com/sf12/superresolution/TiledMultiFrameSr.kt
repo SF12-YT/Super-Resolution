@@ -42,21 +42,18 @@ internal object TiledMultiFrameSr {
         progress("Finding the sharpest reference and aligning the burst…")
         val referenceOnly = mode == ReconstructionMode.REFERENCE_ONLY
         val denseFlow = mode != ReconstructionMode.GLOBAL_ONLY && !referenceOnly
-        val alignments = analyse(resolver, frames, denseFlow, progress)
+        val alignments = analyse(resolver, frames, denseFlow, !referenceOnly, progress)
         val accepted = alignments.indices.filter { alignments[it].accepted }
         require(accepted.size >= if (referenceOnly) 1 else 2) {
             "Only ${accepted.size} frames aligned reliably. Try a steadier burst."
         }
 
-        // Keep reconstruction on the CPU while the GLES backend is under investigation.
-        // The two CPU methods remain selectable so the output-centric gather can be compared
-        // against the previous scatter implementation on exactly the same input burst.
-        val useGather = mode == ReconstructionMode.ADAPTIVE_GATHER
+        val useGather = mode == ReconstructionMode.ADAPTIVE_GATHER || mode == ReconstructionMode.GLOBAL_ONLY
         val referenceIndex = alignments.first().referenceIndex
         val gpu: Gles31SplatBackend? = null
         val backendName = when (mode) {
             ReconstructionMode.REFERENCE_ONLY -> "DIAGNOSTIC · reference-only bilinear"
-            ReconstructionMode.GLOBAL_ONLY -> "DIAGNOSTIC · global ORB/ECC only"
+            ReconstructionMode.GLOBAL_ONLY -> "DIAGNOSTIC · global ORB/ECC + adaptive gather"
             ReconstructionMode.ADAPTIVE_GATHER -> "CPU · tile-motion gather + 2-pass back-projection"
             ReconstructionMode.SCATTER_BASELINE -> "CPU · original bilinear scatter baseline"
         }
@@ -209,8 +206,8 @@ internal object TiledMultiFrameSr {
                                     val b = ((sums[2 * plane + p].toLong() and 0xffffffffL) / wt).toInt().coerceIn(0, 255)
                                     (r shl 16) or (g shl 8) or b
                                 } else {
-                                    val sourceX = (x.toFloat() / scale).coerceIn(0f, (w - 1).toFloat())
-                                    val sourceY = (gy.toFloat() / scale - baseY).coerceIn(0f, (base.size / w - 1).toFloat())
+                                    val sourceX = ((x + 0.5f) / scale - 0.5f).coerceIn(0f, (w - 1).toFloat())
+                                    val sourceY = ((gy + 0.5f) / scale - 0.5f - baseY).coerceIn(0f, (base.size / w - 1).toFloat())
                                     bilinearSample(base, w, base.size / w, sourceX, sourceY)
                                 }
                             }
@@ -254,6 +251,7 @@ internal object TiledMultiFrameSr {
         resolver: ContentResolver,
         frames: List<SrFrame>,
         denseFlow: Boolean,
+        alignOthers: Boolean,
         progress: (String) -> Unit
     ): List<ShiftSet> {
         var refIndex = 0
@@ -270,7 +268,7 @@ internal object TiledMultiFrameSr {
         val reference = ref ?: error("Could not decode a reference frame.")
         require(reference.sharpness > 0f) { "The selected images do not contain enough detail for alignment." }
         return frames.mapIndexed { i, frame ->
-            if (i == refIndex) {
+            if (i == refIndex || !alignOthers) {
                 ShiftSet(
                     refIndex, 0f, 0f, 1f, true,
                     SrMotionField.identity(frame.width, frame.height, reference.width, reference.height)
@@ -307,7 +305,7 @@ internal object TiledMultiFrameSr {
 
     private fun preview(resolver: ContentResolver, frame: SrFrame): Preview {
         var sample = 1
-        while (max(frame.width / sample, frame.height / sample) > 320) sample *= 2
+        while (max(frame.width / sample, frame.height / sample) > 512) sample *= 2
         val decoded = resolver.openInputStream(frame.uri)!!.use {
             BitmapFactory.decodeStream(it, null, BitmapFactory.Options().apply {
                 inSampleSize = sample
@@ -423,8 +421,9 @@ internal object TiledMultiFrameSr {
                 referenceY !in 0f..(motion.sourceHeight - 1f)) continue
 
             val c = pixels[y * sw + x]
-            val px = referenceX * scale
-            val py = referenceY * scale - bandY
+            // Match the inverse pixel-centre mapping used by gather and back-projection.
+            val px = (referenceX + 0.5f) * scale - 0.5f
+            val py = (referenceY + 0.5f) * scale - 0.5f - bandY
             val ix = floor(px).toInt()
             val iy = floor(py).toInt()
             val fx = px - ix
