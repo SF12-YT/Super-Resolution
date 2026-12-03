@@ -222,7 +222,7 @@ class MainActivity : ComponentActivity() {
             }
             if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
             Text(status, style = MaterialTheme.typography.bodySmall)
-            Text("CPU performs ORB/RANSAC, multi-scale ECC and DIS registration. Adaptive gather uses OpenGL ES 3.1 compute when the device driver supports it, with automatic CPU fallback; robust back-projection and PNG encoding remain CPU-side. RAM use is bounded by 48-row output bands and a small refinement-frame cache. Optical flow cannot fully correct large parallax, rolling shutter, occlusion or independently moving objects.", style = MaterialTheme.typography.labelSmall)
+            Text("CPU performs ORB/RANSAC, multi-scale ECC and DIS registration. Adaptive gather uses OpenGL ES 3.1 compute when supported, with CPU fallback and CPU back-projection. Lanczos-3 fusion is a separate CPU RGB resampling/fusion baseline and deliberately omits back-projection. RAM use is bounded by 48-row output bands. Optical flow cannot fully correct large parallax, rolling shutter, occlusion or independently moving objects.", style = MaterialTheme.typography.labelSmall)
         }
     }
 }
