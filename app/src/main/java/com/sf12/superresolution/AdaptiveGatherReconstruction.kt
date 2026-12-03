@@ -13,8 +13,10 @@ import kotlin.math.sin
 import kotlin.math.sqrt
 
 internal enum class ReconstructionMode(val label: String) {
-    ADAPTIVE_GATHER("Adaptive gather"),
-    SCATTER_BASELINE("Scatter baseline")
+    REFERENCE_ONLY("Reference-only bilinear"),
+    GLOBAL_ONLY("Global alignment only"),
+    ADAPTIVE_GATHER("Full alignment + adaptive gather"),
+    SCATTER_BASELINE("Full alignment + scatter")
 }
 
 /**
