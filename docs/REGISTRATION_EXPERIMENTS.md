@@ -24,9 +24,28 @@ The interpolated preview is strictly an alignment working image. Reconstruction 
 
 Do not select a mode based only on apparent sharpness. Check for ringing, doubled edges, texture hallucination, local warping and noise amplification.
 
-## Synthetic ground-truth benchmark specification
+## Synthetic ground-truth benchmark
 
-The next validation layer should render a known high-resolution test scene through a controlled forward model:
+The repository includes a small Python helper for generating and scoring a reproducible test burst. It requires Python 3.10+, NumPy and Pillow:
+
+```bash
+python -m pip install numpy pillow
+python tools/synthetic_burst_benchmark.py generate --reference test-chart.png --output-dir /tmp/sr-burst --scale 2 --frames 10 --seed 42
+```
+
+Import only the generated `frame_*.png` files into the Android app. Keep `ground_truth.png` out of the import selection. After reconstruction, score the output against that truth image:
+
+```bash
+python tools/synthetic_burst_benchmark.py evaluate --reference /tmp/sr-burst/ground_truth.png --candidate reconstructed.png --border 4
+```
+
+The report contains RGB PSNR, whole-image luminance SSIM and edge-gradient RMSE. The SSIM is a global statistic, not a windowed implementation; use it as a repeatable comparison indicator and inspect the same crops visually.
+
+The generator's forward model is deliberately configurable and simplified. It starts from a high-resolution image and applies Gaussian optical blur, known fractional translations, area integration into sensor pixels, exposure variation and linear-light additive Gaussian noise. It writes the known transforms and random seed to `manifest.json`.
+
+### Forward model and interpretation
+
+The benchmark renders a known high-resolution test scene through a controlled forward model:
 
 - Start from a known high-resolution reference containing slanted edges, zone plates, fine foliage-like texture and flat areas.
 - Apply a configurable optical point-spread function before pixel integration and downsampling.
@@ -36,4 +55,4 @@ The next validation layer should render a known high-resolution test scene throu
 
 Report at least translation RMSE in source pixels, PSNR, SSIM, slanted-edge MTF50 or an equivalent edge-acutance measure, and a noise/ringing metric. Include per-region scores rather than only one global average. Keep the forward model and random seed fixed across algorithm comparisons.
 
-The existing JVM unit tests cover preview interpolation geometry and local phase accounting. They do not yet constitute this full optical/sensor simulation benchmark, and no improvement in recovered detail should be claimed until that benchmark and real-burst crops support it.
+The existing JVM unit tests cover preview interpolation geometry and local phase accounting. The Python helper provides repeatable burst generation and image scoring, but it does not automatically invoke the Android reconstruction or calculate registration RMSE from the manifest. No improvement in recovered detail should be claimed until multiple generated bursts and real-burst crops support it.
