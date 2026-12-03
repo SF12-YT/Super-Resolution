@@ -213,7 +213,7 @@ internal object TiledMultiFrameSr {
                         for (x in 0 until ow) {
                             val p = y * ow + x
                             val rgb = if (referenceOnly) {
-                                val sourceX = ((x + 0.5f) / scale - 0.5f).coerceIn(0f, (w - 1).toFloat())
+                                val sourceX = (SrPixelGeometry.outputToSourceCoordinate(x.toFloat(), scale)).coerceIn(0f, (w - 1).toFloat())
                                 val sourceY = (SrPixelGeometry.outputToSourceCoordinate(gy.toFloat(), scale) - baseY)
                                     .coerceIn(0f, (base.size / w - 1).toFloat())
                                 bilinearSample(base, w, base.size / w, sourceX, sourceY)
@@ -232,8 +232,8 @@ internal object TiledMultiFrameSr {
                                     val b = ((sums[2 * plane + p].toLong() and 0xffffffffL) / wt).toInt().coerceIn(0, 255)
                                     (r shl 16) or (g shl 8) or b
                                 } else {
-                                    val sourceX = ((x + 0.5f) / scale - 0.5f).coerceIn(0f, (w - 1).toFloat())
-                                    val sourceY = ((gy + 0.5f) / scale - 0.5f - baseY).coerceIn(0f, (base.size / w - 1).toFloat())
+                                    val sourceX = SrPixelGeometry.outputToSourceCoordinate(x.toFloat(), scale).coerceIn(0f, (w - 1).toFloat())
+                                    val sourceY = (SrPixelGeometry.outputToSourceCoordinate(gy.toFloat(), scale) - baseY).coerceIn(0f, (base.size / w - 1).toFloat())
                                     bilinearSample(base, w, base.size / w, sourceX, sourceY)
                                 }
                             }
