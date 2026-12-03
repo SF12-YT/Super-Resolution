@@ -208,6 +208,7 @@ class MainActivity : ComponentActivity() {
                         ReconstructionMode.REFERENCE_ONLY -> "Bilinear upscale of the sharpest single frame. No burst fusion; this is the baseline."
                         ReconstructionMode.GLOBAL_ONLY -> "ORB/RANSAC + ECC global alignment with the same adaptive gather and back-projection as the full path. Dense DIS flow is disabled."
                         ReconstructionMode.ADAPTIVE_GATHER -> "Full ORB/ECC/DIS alignment, adaptive gather fusion and robust back-projection."
+                        ReconstructionMode.LANCZOS3_FUSION -> "Full ORB/ECC/DIS alignment, 6-tap Lanczos-3 resampling of each registered RGB frame, then confidence-weighted fusion. Back-projection is disabled so this remains an independent comparison baseline."
                         ReconstructionMode.SCATTER_BASELINE -> "Full ORB/ECC/DIS alignment with corrected pixel-centre scatter mapping."
                     },
                     style = MaterialTheme.typography.bodySmall
