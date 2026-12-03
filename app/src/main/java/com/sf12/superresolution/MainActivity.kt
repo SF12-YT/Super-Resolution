@@ -189,6 +189,8 @@ class MainActivity : ComponentActivity() {
                 OutlinedButton(onClick = {
                     frames.forEach { runCatching { it.thumbnail.recycle() } }
                     frames = emptyList()
+                    alignmentReport = ""
+                    regionalCoverageReport = ""
                     status = "Choose 2–50 photographs from the same short burst."
                 }, enabled = !busy) { Text("Clear") }
             }
