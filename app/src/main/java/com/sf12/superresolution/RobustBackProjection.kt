@@ -71,8 +71,8 @@ internal object RobustBackProjection {
                             referenceY < firstReferenceY || referenceY > lastReferenceY) continue
 
                         frame.motion.sampleInto(referenceX, referenceY, flowValues)
-                        val highX = (referenceX + 0.5f) * scale - 0.5f
-                        val highY = (referenceY + 0.5f) * scale - 0.5f - bandY
+                        val highX = SrPixelGeometry.sourceToOutputCoordinate(referenceX, scale)
+                        val highY = SrPixelGeometry.sourceToOutputCoordinate(referenceY, scale) - bandY
                         if (highX < 0f || highX > outputWidth - 1f || highY < 0f || highY > bandHeight - 1f) continue
 
                         val observed = frame.pixels[localY * frame.width + sourceX]
