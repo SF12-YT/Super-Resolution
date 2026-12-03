@@ -140,8 +140,8 @@ internal object OpenCvBurstAligner {
                 backward.release()
             }
 
-            val columns = max(2, min(40, (width - 1) / FLOW_GRID_STEP + 1))
-            val rows = max(2, min(30, (height - 1) / FLOW_GRID_STEP + 1))
+            val columns = max(2, min(FLOW_GRID_MAX_COLUMNS, (width - 1) / FLOW_GRID_STEP + 1))
+            val rows = max(2, min(FLOW_GRID_MAX_ROWS, (height - 1) / FLOW_GRID_STEP + 1))
             val spacingX = (width - 1f) / (columns - 1)
             val spacingY = (height - 1f) / (rows - 1)
             val field = SrMotionField(
@@ -358,8 +358,8 @@ internal object OpenCvBurstAligner {
         width: Int,
         height: Int
     ): Triple<FloatArray, FloatArray, FloatArray> {
-        val columns = max(2, min(40, (width - 1) / FLOW_GRID_STEP + 1))
-        val rows = max(2, min(30, (height - 1) / FLOW_GRID_STEP + 1))
+        val columns = max(2, min(FLOW_GRID_MAX_COLUMNS, (width - 1) / FLOW_GRID_STEP + 1))
+        val rows = max(2, min(FLOW_GRID_MAX_ROWS, (height - 1) / FLOW_GRID_STEP + 1))
         val dx = FloatArray(columns * rows)
         val dy = FloatArray(columns * rows)
         val confidence = FloatArray(columns * rows)
