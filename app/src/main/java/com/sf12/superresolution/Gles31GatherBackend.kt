@@ -276,10 +276,25 @@ internal class Gles31GatherBackend private constructor() : Closeable {
             intArrayOf(EGL14.EGL_WIDTH, 1, EGL14.EGL_HEIGHT, 1, EGL14.EGL_NONE), 0
         )
         check(surface != EGL14.EGL_NO_SURFACE) { "Could not create the off-screen GPU surface." }
-        context = EGL14.eglCreateContext(
-            display, selected, EGL14.EGL_NO_CONTEXT,
-            intArrayOf(EGL14.EGL_CONTEXT_CLIENT_VERSION, 3, EGL14.EGL_NONE), 0
-        )
+        val eglExtensions = EGL14.eglQueryString(display, EGL14.EGL_EXTENSIONS).orEmpty()
+        context = if (eglExtensions.contains("EGL_KHR_create_context")) {
+            EGL14.eglCreateContext(
+                display, selected, EGL14.EGL_NO_CONTEXT,
+                intArrayOf(
+                    EGL14.EGL_CONTEXT_CLIENT_VERSION, 3,
+                    EGL_CONTEXT_MINOR_VERSION_KHR, 1,
+                    EGL14.EGL_NONE
+                ), 0
+            )
+        } else EGL14.EGL_NO_CONTEXT
+        if (context == EGL14.EGL_NO_CONTEXT) {
+            // Some older EGL implementations expose ES 3.1 but do not expose
+            // KHR_create_context. Try the platform's default ES 3.x context.
+            context = EGL14.eglCreateContext(
+                display, selected, EGL14.EGL_NO_CONTEXT,
+                intArrayOf(EGL14.EGL_CONTEXT_CLIENT_VERSION, 3, EGL14.EGL_NONE), 0
+            )
+        }
         check(context != EGL14.EGL_NO_CONTEXT) { "Could not create an OpenGL ES context." }
         check(EGL14.eglMakeCurrent(display, surface, surface, context)) {
             "Could not activate the GPU context."
@@ -367,6 +382,7 @@ internal class Gles31GatherBackend private constructor() : Closeable {
 
     companion object {
         private const val EGL_OPENGL_ES3_BIT_KHR = 0x0040
+        private const val EGL_CONTEXT_MINOR_VERSION_KHR = 0x30FB
         private const val GL_MAX_SHADER_STORAGE_BLOCK_SIZE = 0x90DE
 
         @Volatile
