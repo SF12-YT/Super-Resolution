@@ -8,7 +8,7 @@ Standalone Android project for classical multi-frame photographic super-resoluti
 - Selects a sharp reference frame from luminance previews.
 - Estimates a global translation/rotation/uniform-scale similarity transform with ORB feature matches and RANSAC.
 - Refines the global transform coarse-to-fine with OpenCV ECC; the affine estimate is projected back to a similarity transform.
-- Uses previews up to 512 pixels on the longest dimension, DIS medium-quality optical flow, and a denser 4-preview-pixel residual grid.
+- Uses previews up to 512 pixels on the longest dimension, DIS medium-quality optical flow, and a 4-preview-pixel residual grid (up to 128 × 96 nodes).
 - Samples the dense forward/backward flow bilinearly at motion-grid nodes instead of rounding motion to integer preview pixels.
 - Checks local flow using forward/backward consistency and photometric residuals.
 - Composes global and local motion into a reference-to-source field used by reconstruction and GPU sampling.
@@ -19,7 +19,7 @@ Standalone Android project for classical multi-frame photographic super-resoluti
 
 ## GPU reconstruction
 
-The adaptive-gather path attempts to initialise an off-screen OpenGL ES 3.1 compute backend. The compute shader is output-centric: each invocation owns one high-resolution output pixel and accumulates a motion-compensated, confidence-weighted 3×3 source neighbourhood. It consumes the same composed displacement/confidence grid and reference statistics as the CPU gather implementation, so it does not fall back to the old translation-only GPU shader.
+The adaptive-gather path attempts to initialise an off-screen OpenGL ES 3.1 compute backend. The compute shader is output-centric: each invocation owns one high-resolution output pixel and accumulates a motion-compensated, confidence-weighted 3×3 source neighbourhood. It consumes the same composed displacement/confidence grid as the CPU gather implementation. Reference statistics are calculated by a GPU pre-pass for each band, avoiding a full CPU-to-GPU statistics upload. Before enabling GPU reconstruction, a deterministic synthetic 8 × 8 CPU/GPU equivalence test runs on the actual driver; GPU is rejected and CPU fallback is selected if the error exceeds tolerance.
 
 The following work deliberately remains on the CPU:
 
