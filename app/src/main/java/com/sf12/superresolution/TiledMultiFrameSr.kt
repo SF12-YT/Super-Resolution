@@ -410,7 +410,7 @@ internal object TiledMultiFrameSr {
                     SrMotionField.identity(frame.width, frame.height, reference.width, reference.height)
                 )
             } else {
-                val candidate = preview(resolver, frame)
+                val candidate = preview(resolver, frame, alignmentScale)
                 if (candidate.width != reference.width || candidate.height != reference.height) {
                     ShiftSet(
                         refIndex, 0f, 0f, 0f, false,
