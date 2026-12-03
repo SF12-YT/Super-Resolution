@@ -34,7 +34,8 @@ internal data class SrSummary(
     val shifts: List<SrShift>,
     val backend: String,
     val subpixelPhasesCovered: Int,
-    val subpixelPhaseCount: Int
+    val subpixelPhaseCount: Int,
+    val regionalPhaseCoverage: List<Int> = emptyList()
 )
 
 internal object TiledMultiFrameSr {
@@ -51,14 +52,23 @@ internal object TiledMultiFrameSr {
 
         progress("Finding the sharpest reference and aligning the burst…")
         val referenceOnly = mode == ReconstructionMode.REFERENCE_ONLY
+        val upscaledAlignment = mode == ReconstructionMode.UPSCALED_ALIGNMENT ||
+            mode == ReconstructionMode.UPSCALED_ALIGNMENT_BACK_PROJECTION
+        val extendedBackProjection = mode == ReconstructionMode.EXTENDED_BACK_PROJECTION ||
+            mode == ReconstructionMode.UPSCALED_ALIGNMENT_BACK_PROJECTION
+        val alignmentScale = if (upscaledAlignment) 2 else 1
         val denseFlow = mode != ReconstructionMode.GLOBAL_ONLY && !referenceOnly
-        val alignments = analyse(resolver, frames, denseFlow, !referenceOnly, progress)
+        val alignments = analyse(resolver, frames, denseFlow, !referenceOnly, alignmentScale, progress)
         val accepted = alignments.indices.filter { alignments[it].accepted }
         require(accepted.size >= if (referenceOnly) 1 else 2) {
             "Only ${accepted.size} frames aligned reliably. Try a steadier burst."
         }
 
-        val useGather = mode == ReconstructionMode.ADAPTIVE_GATHER || mode == ReconstructionMode.GLOBAL_ONLY
+        val useGather = mode == ReconstructionMode.ADAPTIVE_GATHER ||
+            mode == ReconstructionMode.GLOBAL_ONLY ||
+            mode == ReconstructionMode.UPSCALED_ALIGNMENT ||
+            mode == ReconstructionMode.EXTENDED_BACK_PROJECTION ||
+            mode == ReconstructionMode.UPSCALED_ALIGNMENT_BACK_PROJECTION
         val useLanczos = mode == ReconstructionMode.LANCZOS3_FUSION
         val useFloatFusion = useGather || useLanczos
         val referenceIndex = alignments.first().referenceIndex
@@ -85,7 +95,16 @@ internal object TiledMultiFrameSr {
                 "CPU · global ORB/ECC + adaptive gather + CPU back-projection" +
                     (gpuFallbackReason?.let { " · GPU fallback: $it" } ?: "")
             mode == ReconstructionMode.ADAPTIVE_GATHER ->
-                "CPU · motion-aware adaptive gather + CPU back-projection" +
+                "CPU · motion-aware adaptive gather + 4-frame / 2-pass back-projection" +
+                    (gpuFallbackReason?.let { " · GPU fallback: $it" } ?: "")
+            mode == ReconstructionMode.UPSCALED_ALIGNMENT ->
+                "CPU/GPU · 2× alignment working grid + adaptive gather + 4-frame / 2-pass back-projection" +
+                    (gpuFallbackReason?.let { " · GPU fallback: $it" } ?: "")
+            mode == ReconstructionMode.EXTENDED_BACK_PROJECTION ->
+                "CPU/GPU · adaptive gather HR initial estimate + 8-frame / 3-pass back-projection" +
+                    (gpuFallbackReason?.let { " · GPU fallback: $it" } ?: "")
+            mode == ReconstructionMode.UPSCALED_ALIGNMENT_BACK_PROJECTION ->
+                "CPU/GPU · 2× alignment working grid + HR gather initial estimate + 8-frame / 3-pass back-projection" +
                     (gpuFallbackReason?.let { " · GPU fallback: $it" } ?: "")
             mode == ReconstructionMode.LANCZOS3_FUSION ->
                 "CPU · subpixel Lanczos-3 RGB resampling + weighted fusion · no back-projection"
@@ -96,7 +115,7 @@ internal object TiledMultiFrameSr {
         val backProjectionIndices = if (useGather) {
             (listOf(referenceIndex) + accepted.filter { it != referenceIndex }
                 .sortedByDescending { alignments[it].score * alignments[it].motion.averageConfidence })
-                .take(4).toSet()
+                .take(if (extendedBackProjection) 8 else 4).toSet()
         } else emptySet()
         progress("Alignment complete · $backendName")
         val handles = ArrayList<Handle>()
@@ -244,9 +263,10 @@ internal object TiledMultiFrameSr {
                             sums[3 * plane + p] = 1f
                         }
                         if (useGather && backProjectionFrames.size >= 2) {
-                            progress("Back-projecting detail · 2 robust passes…")
+                            val refinementPasses = if (extendedBackProjection) 3 else 2
+                            progress("Back-projecting detail · ${backProjectionFrames.size} frames · $refinementPasses robust passes…")
                             RobustBackProjection.refineBand(
-                                sums, ow, bandH, bandY, scale, backProjectionFrames, 2
+                                sums, ow, bandH, bandY, scale, backProjectionFrames, refinementPasses
                             )
                         }
                     }
@@ -300,7 +320,10 @@ internal object TiledMultiFrameSr {
                 },
                 backendName,
                 measureSubpixelPhaseCoverage(alignments, accepted, scale),
-                scale * scale
+                scale * scale,
+                AlignmentPreview.regionalPhaseCoverage(
+                    alignments.map { it.motion }, accepted, scale
+                )
             )
         } finally {
             handles.asReversed().forEach { runCatching { it.close() } }
@@ -355,12 +378,13 @@ internal object TiledMultiFrameSr {
         frames: List<SrFrame>,
         denseFlow: Boolean,
         alignOthers: Boolean,
+        alignmentScale: Int,
         progress: (String) -> Unit
     ): List<ShiftSet> {
         var refIndex = 0
         var ref: Preview? = null
         frames.forEachIndexed { i, frame ->
-            val candidate = preview(resolver, frame)
+            val candidate = preview(resolver, frame, alignmentScale)
             if (ref == null || candidate.sharpness > ref!!.sharpness) {
                 ref = candidate
                 refIndex = i
@@ -412,7 +436,7 @@ internal object TiledMultiFrameSr {
         }
     }
 
-    private fun preview(resolver: ContentResolver, frame: SrFrame): Preview {
+    private fun preview(resolver: ContentResolver, frame: SrFrame, alignmentScale: Int): Preview {
         var sample = 1
         while (max(frame.width / sample, frame.height / sample) > 512) sample *= 2
         val decoded = resolver.openInputStream(frame.uri)!!.use {
@@ -428,8 +452,19 @@ internal object TiledMultiFrameSr {
             val c = pixels[n]
             ((c shr 16 and 255) * 0.299f + (c shr 8 and 255) * 0.587f + (c and 255) * 0.114f)
         }
+        // Choose the reference using the real decoded preview, not interpolation-created edges.
         val sharpness = laplacian(gray, rotated.width, rotated.height)
-        val result = Preview(gray, rotated.width, rotated.height, sharpness)
+        // This enlarged lattice is used only by ORB/ECC/DIS registration. Original-resolution
+        // decoder regions remain the only measurements passed to reconstruction/back-projection.
+        val alignmentGray = AlignmentPreview.upsampleBilinear(
+            gray, rotated.width, rotated.height, alignmentScale
+        )
+        val result = Preview(
+            alignmentGray,
+            Math.multiplyExact(rotated.width, alignmentScale),
+            Math.multiplyExact(rotated.height, alignmentScale),
+            sharpness
+        )
         rotated.recycle()
         return result
     }
