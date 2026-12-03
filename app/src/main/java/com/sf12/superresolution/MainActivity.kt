@@ -206,9 +206,9 @@ class MainActivity : ComponentActivity() {
                 Text(
                     when (reconstructionMode) {
                         ReconstructionMode.REFERENCE_ONLY -> "Bilinear upscale of the sharpest single frame. No burst fusion; this is the baseline."
-                        ReconstructionMode.GLOBAL_ONLY -> "ORB/RANSAC + ECC global alignment. Dense DIS flow is disabled."
+                        ReconstructionMode.GLOBAL_ONLY -> "ORB/RANSAC + ECC global alignment with the same adaptive gather and back-projection as the full path. Dense DIS flow is disabled."
                         ReconstructionMode.ADAPTIVE_GATHER -> "Full ORB/ECC/DIS alignment, adaptive gather fusion and robust back-projection."
-                        ReconstructionMode.SCATTER_BASELINE -> "Full ORB/ECC/DIS alignment with the original scatter fusion."
+                        ReconstructionMode.SCATTER_BASELINE -> "Full ORB/ECC/DIS alignment with corrected pixel-centre scatter mapping."
                     },
                     style = MaterialTheme.typography.bodySmall
                 )
@@ -221,7 +221,7 @@ class MainActivity : ComponentActivity() {
             }
             if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
             Text(status, style = MaterialTheme.typography.bodySmall)
-            Text("CPU performs ORB/RANSAC global similarity alignment, multi-scale ECC refinement, DIS local flow and robust reconstruction. RAM use is bounded by 48-row output bands and a small refinement-frame cache. GPU compute remains disabled pending on-device validation. Optical flow cannot fully correct large parallax, rolling shutter, occlusion or independently moving objects.", style = MaterialTheme.typography.labelSmall)
+            Text("CPU performs ORB/RANSAC, multi-scale ECC and DIS registration. Adaptive gather uses OpenGL ES 3.1 compute when the device driver supports it, with automatic CPU fallback; robust back-projection and PNG encoding remain CPU-side. RAM use is bounded by 48-row output bands and a small refinement-frame cache. Optical flow cannot fully correct large parallax, rolling shutter, occlusion or independently moving objects.", style = MaterialTheme.typography.labelSmall)
         }
     }
 }
