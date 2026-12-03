@@ -132,6 +132,8 @@ internal class SrMotionField(
 
     internal val gpuGridColumns: Int get() = columns
     internal val gpuGridRows: Int get() = rows
+    internal val gpuPreviewWidth: Int get() = previewWidth
+    internal val gpuPreviewHeight: Int get() = previewHeight
 
     private fun localSample(values: FloatArray, previewX: Float, previewY: Float): Float {
         val gridX = if (columns > 1) {
