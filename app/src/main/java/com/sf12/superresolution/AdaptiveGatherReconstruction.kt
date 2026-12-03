@@ -104,7 +104,7 @@ internal object AdaptiveGatherReconstruction {
             val motionValues = FloatArray(3)
 
             for (x in 0 until outputWidth) {
-                val referenceX = (x + 0.5f) / scale - 0.5f
+                val referenceX = SrPixelGeometry.outputToSourceCoordinate(x.toFloat(), scale)
                 if (motion != null) {
                     motion.sampleInto(referenceX, referenceY, motionValues)
                 } else {
