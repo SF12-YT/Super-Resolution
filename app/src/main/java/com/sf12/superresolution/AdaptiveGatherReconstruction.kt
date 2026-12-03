@@ -16,6 +16,9 @@ internal enum class ReconstructionMode(val label: String) {
     REFERENCE_ONLY("Reference-only bilinear"),
     GLOBAL_ONLY("Global alignment only"),
     ADAPTIVE_GATHER("Full alignment + adaptive gather"),
+    UPSCALED_ALIGNMENT("2× alignment preview + adaptive gather"),
+    EXTENDED_BACK_PROJECTION("HR initial estimate + 8-frame refinement"),
+    UPSCALED_ALIGNMENT_BACK_PROJECTION("2× alignment + 8-frame refinement"),
     LANCZOS3_FUSION("Full alignment + Lanczos-3 RGB fusion"),
     SCATTER_BASELINE("Full alignment + scatter")
 }
