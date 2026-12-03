@@ -68,6 +68,14 @@ Requires JDK 17, Android SDK platform 35 and Gradle 8.9.
 gradle --no-daemon :app:testDebugUnitTest :app:assembleDebug
 ```
 
+The synthetic burst tool is separate from Android CI and requires Python 3.10+, NumPy and Pillow. Usage and interpretation are documented in [Registration experiments](docs/REGISTRATION_EXPERIMENTS.md).
+
+```bash
+python -m pip install numpy pillow
+python tools/synthetic_burst_benchmark.py generate --reference test-chart.png --output-dir ./sr-burst --scale 2 --frames 10 --seed 42
+python tools/synthetic_burst_benchmark.py evaluate --reference ./sr-burst/ground_truth.png --candidate reconstructed.png --border 4
+```
+
 Debug APK: `app/build/outputs/apk/debug/app-debug.apk` (ARM64 only; target device family: Galaxy S10e).
 
 ## Next engineering milestones
