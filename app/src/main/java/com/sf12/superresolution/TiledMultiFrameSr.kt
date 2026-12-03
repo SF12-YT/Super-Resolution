@@ -70,14 +70,10 @@ internal object TiledMultiFrameSr {
             mode == ReconstructionMode.REFERENCE_ONLY ->
                 "DIAGNOSTIC · reference-only bilinear"
             mode == ReconstructionMode.GLOBAL_ONLY ->
-                "CPU · global ORB/ECC + adaptive gather + CPU back-projection"
-            mode == ReconstructionMode.ADAPTIVE_GATHER ->
-                "CPU · motion-aware adaptive gather + CPU back-projection"
+                "CPU · global ORB/ECC + adaptive gather + CPU back-projection" +
+                    (gpuFallbackReason?.let { " · GPU fallback: $it" } ?: "")
             mode == ReconstructionMode.ADAPTIVE_GATHER ->
                 "CPU · motion-aware adaptive gather + CPU back-projection" +
-                    (gpuFallbackReason?.let { " · GPU fallback: $it" } ?: "")
-            mode == ReconstructionMode.GLOBAL_ONLY ->
-                "CPU · global ORB/ECC + adaptive gather + CPU back-projection" +
                     (gpuFallbackReason?.let { " · GPU fallback: $it" } ?: "")
             else -> "CPU · corrected bilinear scatter"
         }
@@ -141,7 +137,7 @@ internal object TiledMultiFrameSr {
                             basePixels = input
                             baseY = sy0
                             if (useGather) {
-                                        referenceStats = AdaptiveGatherReconstruction.buildReferenceStats(
+                                referenceStats = AdaptiveGatherReconstruction.buildReferenceStats(
                                     input, region.width, region.height, sy0, bandY, bandH, ow, scale
                                 )
                                 gpu?.setReferenceStats(referenceStats!!)
