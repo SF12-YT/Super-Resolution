@@ -8,7 +8,7 @@ Standalone Android project for classical multi-frame photographic super-resoluti
 - Selects a sharp reference frame from luminance previews.
 - Estimates a global translation/rotation/uniform-scale similarity transform with ORB feature matches and RANSAC.
 - Refines the global transform coarse-to-fine with OpenCV ECC; the affine estimate is projected back to a similarity transform.
-- Uses previews up to 512 pixels on the longest dimension, DIS medium-quality optical flow, and a 4-preview-pixel residual grid (up to 128 × 96 nodes).
+- Uses previews up to 512 pixels on the longest dimension for the baseline, DIS medium-quality optical flow, and a 4-preview-pixel residual grid. The 2× alignment experiment interpolates that preview to a 1024 px maximum working dimension and doubles the residual-grid capacity (up to 256 × 192 nodes).
 - Samples the dense forward/backward flow bilinearly at motion-grid nodes instead of rounding motion to integer preview pixels.
 - Checks local flow using forward/backward consistency and photometric residuals.
 - Composes global and local motion into a reference-to-source field used by reconstruction and GPU sampling.
@@ -16,7 +16,7 @@ Standalone Android project for classical multi-frame photographic super-resoluti
 - Reconstructs output in bounded-memory 48-row horizontal bands and streams PNG output.
 - Provides reference-only, global-only, adaptive-gather, Lanczos-3 RGB fusion and scatter diagnostic paths.
 - Lanczos-3 fusion independently resamples each motion-compensated RGB frame with a 6-tap separable kernel and combines the results in linear light. It is a CPU comparison baseline and deliberately bypasses robust back-projection.
-- Reports accepted-frame statistics and the number of distinct sub-pixel sampling phases observed in reliable motion-field nodes.
+- Reports per-frame source-pixel shifts, confidence, scores and inliers, plus distinct sub-pixel phase coverage for a 4 × 4 spatial tile grid.
 
 ## GPU reconstruction
 
@@ -39,15 +39,18 @@ The app uses 48-row output bands. For common 12-megapixel input at 3×, the GPU 
 
 - **Reference-only:** bilinear upscale of the sharpest frame; bypasses frame registration, burst fusion and back-projection.
 - **Global-only:** ORB/RANSAC + ECC alignment without DIS; uses the same adaptive-gather and back-projection stages as the full gather path.
-- **Full adaptive gather:** global alignment, DIS local motion, confidence-weighted 3×3 adaptive gather and robust back-projection. Uses GLES 3.1 compute when available, otherwise CPU.
+- **Full adaptive gather:** global alignment, DIS local motion, confidence-weighted 3×3 adaptive gather, then four-frame/two-pass robust back-projection. Uses GLES 3.1 compute when available, otherwise CPU.
+- **2× alignment preview:** bilinearly enlarges only the luminance working preview before ORB/RANSAC, ECC and DIS. It also doubles the local motion-grid capacity. Source-resolution image regions remain the only reconstruction measurements; upsampled preview pixels are never fused as new observations.
+- **Extended back-projection:** uses the adaptive-gather high-resolution estimate as the initial image, then refines it against up to eight high-quality original frames over three robust residual passes.
+- **Combined 2× + extended refinement:** enables both experiments together. Compare it separately with the two individual modes to identify which change contributes.
 - **Lanczos-3 RGB fusion:** full global/local alignment, six-tap Lanczos-3 resampling of each registered RGB frame, then confidence-weighted fusion in linear light. It does not run back-projection, exposure normalisation or a calibrated optical/sensor blur model; use it as an independent interpolation/fusion comparison, not as a claimed quality upgrade.
 - **Full scatter:** full global/local alignment with the corrected pixel-centre scatter mapping.
 
-Keep the same input burst and scale when comparing outputs. The reported sub-pixel phase coverage is an acquisition diagnostic: it counts distinct phase bins represented by reliable motion-grid nodes. It does not guarantee that every output region has sufficient coverage or that new detail was recovered.
+Keep the same input burst and scale when comparing outputs. Global phase coverage can hide weak areas, so the app also reports a 4 × 4 regional phase map and per-frame registration diagnostics. These are acquisition/alignment diagnostics: they do not guarantee correct motion or recovered optical detail. The 2× preview can improve the numerical working grid for registration, but it does not add information to the source photographs.
 
 ## Important limitations
 
-- Registration works on downscaled luminance previews, not full-resolution RAW sensor data.
+- Registration works on downscaled luminance previews, not full-resolution RAW sensor data. The 2× mode interpolates those previews; it does not restore motion or texture already lost during preview downsampling.
 - The global model is a 4-DOF similarity transform, not a projective camera model.
 - DIS residual flow remains preview-resolution. It cannot fully correct large parallax, depth changes, rolling shutter, occlusion or independently moving objects.
 - Forward/backward and photometric checks reduce unreliable contributions but cannot guarantee correct matches in repetitive, blurred or textureless regions.
@@ -69,9 +72,9 @@ Debug APK: `app/build/outputs/apk/debug/app-debug.apk` (ARM64 only; target devic
 
 ## Next engineering milestones
 
-1. Compare Lanczos-3 RGB fusion with adaptive gather and scatter on identical synthetic and real bursts; evaluate crops and quality metrics rather than output dimensions alone.
-2. Add a synthetic ground-truth burst suite with known subpixel shifts, blur, sampling and noise; report PSNR, SSIM and edge/detail recovery for each reconstruction path.
-3. Add visual registration diagnostics: reference/source overlay, motion vectors, residual heatmap and invalid-region masks.
+1. Add a full synthetic ground-truth burst benchmark with known subpixel shifts, optical blur, pixel integration, noise and exposure changes; report registration error, PSNR/SSIM and edge/detail recovery.
+2. Add visual registration diagnostics: reference/source overlays, dense motion vectors, residual heatmaps and invalid-region masks.
+3. Calibrate the back-projection forward model against the camera's blur and pixel-integration response before treating it as a quantitative inverse reconstruction.
 4. Improve exposure/white-balance compensation and spatially local frame rejection.
 5. Benchmark alignment and reconstruction quality, memory, runtime and thermal behaviour on the target phone.
 6. Add a RAW/DNG-aware reconstruction path with sensor noise, CFA sampling and a calibrated optical PSF.
