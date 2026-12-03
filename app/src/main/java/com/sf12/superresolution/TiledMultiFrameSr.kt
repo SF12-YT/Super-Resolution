@@ -87,6 +87,10 @@ internal object TiledMultiFrameSr {
         val backendName = when {
             gpu != null && mode == ReconstructionMode.GLOBAL_ONLY ->
                 "GPU · global ORB/ECC + adaptive gather + CPU back-projection"
+            gpu != null && extendedBackProjection ->
+                "GPU · adaptive gather HR initial estimate + 8-frame / 3-pass CPU back-projection"
+            gpu != null && upscaledAlignment ->
+                "GPU · 2× alignment working grid + adaptive gather + 4-frame / 2-pass CPU back-projection"
             gpu != null ->
                 "GPU · motion-aware adaptive gather + CPU back-projection"
             mode == ReconstructionMode.REFERENCE_ONLY ->
