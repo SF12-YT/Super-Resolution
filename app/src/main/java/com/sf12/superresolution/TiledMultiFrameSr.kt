@@ -54,10 +54,11 @@ internal object TiledMultiFrameSr {
         val useGather = mode == ReconstructionMode.ADAPTIVE_GATHER
         val referenceIndex = alignments.first().referenceIndex
         val gpu: Gles31SplatBackend? = null
-        val backendName = if (useGather) {
-            "CPU · tile-motion gather + 2-pass back-projection"
-        } else {
-            "CPU · original bilinear scatter baseline"
+        val backendName = when (mode) {
+            ReconstructionMode.REFERENCE_ONLY -> "DIAGNOSTIC · reference-only bilinear"
+            ReconstructionMode.GLOBAL_ONLY -> "DIAGNOSTIC · global ORB/ECC only"
+            ReconstructionMode.ADAPTIVE_GATHER -> "CPU · tile-motion gather + 2-pass back-projection"
+            ReconstructionMode.SCATTER_BASELINE -> "CPU · original bilinear scatter baseline"
         }
         val processingOrder = if (referenceOnly) listOf(referenceIndex)
             else listOf(referenceIndex) + accepted.filter { it != referenceIndex }
