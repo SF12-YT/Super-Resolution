@@ -40,6 +40,7 @@ internal class Gles31GatherBackend private constructor() : Closeable {
     private var uSourceWidth = -1
     private var uSourceHeight = -1
     private var uRegionY = -1
+    private var uBandY = -1
     private var uGridColumns = -1
     private var uGridRows = -1
     private var uFrameWeight = -1
@@ -48,7 +49,6 @@ internal class Gles31GatherBackend private constructor() : Closeable {
     init {
         createContext()
         program = createProgram()
-        GLES31.glGenTextures(1, intArrayOf(0), 0)
         val textureIds = IntArray(1)
         GLES31.glGenTextures(1, textureIds, 0)
         frameTexture = textureIds[0]
@@ -173,6 +173,7 @@ internal class Gles31GatherBackend private constructor() : Closeable {
         GLES31.glUniform1i(uSourceWidth, sourceWidth)
         GLES31.glUniform1i(uSourceHeight, sourceHeight)
         GLES31.glUniform1i(uRegionY, sourceRegionY)
+        GLES31.glUniform1i(uBandY, bandY)
         GLES31.glUniform1i(uGridColumns, gridColumns)
         GLES31.glUniform1i(uGridRows, gridRows)
         GLES31.glUniform1f(uFrameWeight, frameWeight)
@@ -318,6 +319,7 @@ internal class Gles31GatherBackend private constructor() : Closeable {
         uSourceWidth = GLES31.glGetUniformLocation(linked, "uSourceWidth")
         uSourceHeight = GLES31.glGetUniformLocation(linked, "uSourceHeight")
         uRegionY = GLES31.glGetUniformLocation(linked, "uRegionY")
+        uBandY = GLES31.glGetUniformLocation(linked, "uBandY")
         uGridColumns = GLES31.glGetUniformLocation(linked, "uGridColumns")
         uGridRows = GLES31.glGetUniformLocation(linked, "uGridRows")
         uFrameWeight = GLES31.glGetUniformLocation(linked, "uFrameWeight")
@@ -325,7 +327,7 @@ internal class Gles31GatherBackend private constructor() : Closeable {
         check(
             listOf(
                 uOutputWidth, uBandHeight, uScale, uSourceWidth, uSourceHeight,
-                uRegionY, uGridColumns, uGridRows, uFrameWeight, uIsReference
+                uRegionY, uBandY, uGridColumns, uGridRows, uFrameWeight, uIsReference
             ).all { it >= 0 }
         ) { "GPU gather shader is missing required uniforms." }
         return linked
@@ -389,6 +391,7 @@ internal class Gles31GatherBackend private constructor() : Closeable {
             uniform int uSourceWidth;
             uniform int uSourceHeight;
             uniform int uRegionY;
+            uniform int uBandY;
             uniform int uGridColumns;
             uniform int uGridRows;
             uniform float uFrameWeight;
@@ -467,7 +470,7 @@ internal class Gles31GatherBackend private constructor() : Closeable {
 
                 int outputIndex = outputPosition.y * uOutputWidth + outputPosition.x;
                 float referenceX = (float(outputPosition.x) + 0.5) / float(uScale) - 0.5;
-                float referenceY = (float(outputPosition.y) + float(uCurrentBandY) + 0.5) / float(uScale) - 0.5;
+                float referenceY = (float(outputPosition.y) + float(uBandY) + 0.5) / float(uScale) - 0.5;
                 vec2 referencePosition = vec2(referenceX, referenceY);
                 vec4 motion = sampleMotion(referencePosition);
                 float sourceX = referenceX + motion.x;
