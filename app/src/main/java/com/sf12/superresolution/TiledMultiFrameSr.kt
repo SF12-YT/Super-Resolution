@@ -268,9 +268,14 @@ internal object TiledMultiFrameSr {
         val reference = ref ?: error("Could not decode a reference frame.")
         require(reference.sharpness > 0f) { "The selected images do not contain enough detail for alignment." }
         return frames.mapIndexed { i, frame ->
-            if (i == refIndex || !alignOthers) {
+            if (i == refIndex) {
                 ShiftSet(
                     refIndex, 0f, 0f, 1f, true,
+                    SrMotionField.identity(frame.width, frame.height, reference.width, reference.height)
+                )
+            } else if (!alignOthers) {
+                ShiftSet(
+                    refIndex, 0f, 0f, 0f, false,
                     SrMotionField.identity(frame.width, frame.height, reference.width, reference.height)
                 )
             } else {
@@ -281,7 +286,8 @@ internal object TiledMultiFrameSr {
                         SrMotionField.identity(frame.width, frame.height, reference.width, reference.height)
                     )
                 } else {
-                    progress("Aligning frame " + (i + 1) + "/" + frames.size + " · ORB/RANSAC + ECC + DIS flow…")
+                    progress("Aligning frame " + (i + 1) + "/" + frames.size +
+                        if (denseFlow) " · ORB/RANSAC + ECC + DIS flow…" else " · ORB/RANSAC + ECC…")
                     val estimate = OpenCvBurstAligner.estimate(
                         reference.gray, candidate.gray, candidate.width, candidate.height,
                         frame.width, frame.height, denseFlow
