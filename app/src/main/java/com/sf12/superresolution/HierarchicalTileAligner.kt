@@ -82,8 +82,11 @@ internal class SrMotionField(
 
     fun sampleInto(referenceX: Float, referenceY: Float, destination: FloatArray) {
         require(destination.size >= 3)
-        val previewX = referenceX * (previewWidth - 1f) / max(1f, sourceWidth - 1f)
-        val previewY = referenceY * (previewHeight - 1f) / max(1f, sourceHeight - 1f)
+        // Preview decoding uses BitmapFactory inSampleSize. Keep coordinate and
+        // displacement conversion on the same width/height scale instead of
+        // mixing endpoint ratios with pixel-count ratios.
+        val previewX = referenceX * previewWidth / max(1f, sourceWidth.toFloat())
+        val previewY = referenceY * previewHeight / max(1f, sourceHeight.toFloat())
         val localX = localSample(residualX, previewX, previewY)
         val localY = localSample(residualY, previewX, previewY)
         val alignedX = previewX + localX
@@ -112,10 +115,10 @@ internal class SrMotionField(
         val sample = FloatArray(3)
         for (gy in 0 until rows) {
             val previewY = if (rows > 1) gy * (previewHeight - 1f) / (rows - 1) else (previewHeight - 1f) * 0.5f
-            val referenceY = previewY * max(1f, sourceHeight - 1f) / max(1f, previewHeight - 1f)
+            val referenceY = previewY * sourceHeight / max(1f, previewHeight.toFloat())
             for (gx in 0 until columns) {
                 val previewX = if (columns > 1) gx * (previewWidth - 1f) / (columns - 1) else (previewWidth - 1f) * 0.5f
-                val referenceX = previewX * max(1f, sourceWidth - 1f) / max(1f, previewWidth - 1f)
+                val referenceX = previewX * sourceWidth / max(1f, previewWidth.toFloat())
                 sampleInto(referenceX, referenceY, sample)
                 val index = (gy * columns + gx) * 4
                 packed[index] = sample[0]
