@@ -100,7 +100,8 @@ def phase_offsets(frame_count: int, motion_range: float, rng: np.random.Generato
         (0.42, 0.0), (0.0, -0.42), (0.0, 0.42),
         (-0.38, 0.38), (0.38, -0.38), (0.42, 0.42),
     ]
-    result = pattern[:frame_count]
+    range_scale = motion_range / 0.45
+    result = [(dx * range_scale, dy * range_scale) for dx, dy in pattern[:frame_count]]
     while len(result) < frame_count:
         result.append((
             float(rng.uniform(-motion_range, motion_range)),
@@ -246,10 +247,9 @@ def build_parser() -> argparse.ArgumentParser:
 
 if __name__ == "__main__":
     arguments = build_parser().parse_args()
-    if not 0.0 <= arguments.exposure_range < 1.0 if arguments.command == "generate" else False:
-        raise SystemExit("--exposure-range must be in [0, 1).")
-    if arguments.command == "generate" and (
-        arguments.blur_sigma < 0.0 or arguments.noise_sigma < 0.0 or arguments.motion_range < 0.0
-    ):
-        raise SystemExit("Blur, noise and motion parameters must be non-negative.")
+    if arguments.command == "generate":
+        if not 0.0 <= arguments.exposure_range < 1.0:
+            raise SystemExit("--exposure-range must be in [0, 1).")
+        if arguments.blur_sigma < 0.0 or arguments.noise_sigma < 0.0 or arguments.motion_range < 0.0:
+            raise SystemExit("Blur, noise and motion parameters must be non-negative.")
     arguments.func(arguments)
