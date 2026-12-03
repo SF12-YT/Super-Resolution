@@ -59,6 +59,8 @@ internal object TiledMultiFrameSr {
         }
 
         val useGather = mode == ReconstructionMode.ADAPTIVE_GATHER || mode == ReconstructionMode.GLOBAL_ONLY
+        val useLanczos = mode == ReconstructionMode.LANCZOS3_FUSION
+        val useFloatFusion = useGather || useLanczos
         val referenceIndex = alignments.first().referenceIndex
         var gpuFallbackReason: String? = null
         var gpu: Gles31GatherBackend? = if (useGather && !referenceOnly) {
@@ -85,6 +87,8 @@ internal object TiledMultiFrameSr {
             mode == ReconstructionMode.ADAPTIVE_GATHER ->
                 "CPU · motion-aware adaptive gather + CPU back-projection" +
                     (gpuFallbackReason?.let { " · GPU fallback: $it" } ?: "")
+            mode == ReconstructionMode.LANCZOS3_FUSION ->
+                "CPU · subpixel Lanczos-3 RGB resampling + weighted fusion · no back-projection"
             else -> "CPU · corrected bilinear scatter"
         }
         val processingOrder = if (referenceOnly) listOf(referenceIndex)
@@ -111,8 +115,8 @@ internal object TiledMultiFrameSr {
             }
 
             val maxBandPixels = ow * min(BAND_HEIGHT, oh)
-            var cpuSums: IntArray? = if (gpu == null && !useGather) IntArray(maxBandPixels * 4) else null
-            var gatherSums: FloatArray? = if (gpu == null && useGather) FloatArray(maxBandPixels * 4) else null
+            var cpuSums: IntArray? = if (gpu == null && !useFloatFusion) IntArray(maxBandPixels * 4) else null
+            var gatherSums: FloatArray? = if (gpu == null && useFloatFusion) FloatArray(maxBandPixels * 4) else null
             val encoder = StreamingPngEncoder(output, ow, oh)
             try {
                 var bandY = 0
@@ -121,7 +125,7 @@ internal object TiledMultiFrameSr {
                     val bandPixels = ow * bandH
                     if (gpu != null) {
                         gpu.beginBand(ow, bandH)
-                    } else if (useGather) {
+                    } else if (useFloatFusion) {
                         val sums = gatherSums!!
                         if (sums.size < bandPixels * 4) gatherSums = FloatArray(bandPixels * 4) else sums.fill(0f)
                     } else {
@@ -137,8 +141,20 @@ internal object TiledMultiFrameSr {
                         val shift = alignments[i]
                         val minimumMotionY = shift.motion.minDy
                         val maximumMotionY = shift.motion.maxDy
-                        val sy0 = (floor((bandY - 1f) / scale + minimumMotionY).toInt() - 2).coerceIn(0, h - 1)
-                        val sy1 = (ceil((bandY + bandH).toFloat() / scale + maximumMotionY).toInt() + 2).coerceIn(sy0 + 1, h)
+                        val sy0: Int
+                        val sy1: Int
+                        if (useLanczos) {
+                            // Lanczos-3 needs taps floor(y)-2 through floor(y)+3.
+                            // Decode a full-image source band that contains those taps for
+                            // every output row after accounting for the motion-field bounds.
+                            val firstReferenceY = SrPixelGeometry.outputToSourceCoordinate(bandY.toFloat(), scale)
+                            val lastReferenceY = SrPixelGeometry.outputToSourceCoordinate((bandY + bandH - 1).toFloat(), scale)
+                            sy0 = (floor(firstReferenceY + minimumMotionY).toInt() - 2).coerceIn(0, h - 1)
+                            sy1 = (floor(lastReferenceY + maximumMotionY).toInt() + 4).coerceIn(sy0 + 1, h)
+                        } else {
+                            sy0 = (floor((bandY - 1f) / scale + minimumMotionY).toInt() - 2).coerceIn(0, h - 1)
+                            sy1 = (ceil((bandY + bandH).toFloat() / scale + maximumMotionY).toInt() + 2).coerceIn(sy0 + 1, h)
+                        }
                         val region = decodeBand(handles[i], sy0, sy1)
                         // The GPU gather consumes the Bitmap directly. Only materialise
                         // a CPU pixel array for the reference fallback and frames retained
@@ -182,6 +198,12 @@ internal object TiledMultiFrameSr {
                                 gatherSums!!,
                                 shift.motion
                             )
+                        } else if (useLanczos) {
+                            Lanczos3Reconstruction.accumulateFrame(
+                                input ?: error("Lanczos fusion pixels were not decoded."),
+                                region.width, h, sy0, bandY, ow, bandH, scale,
+                                frameWeight(shift), shift.motion, gatherSums!!
+                            )
                         } else {
                             splat(input ?: error("CPU scatter pixels were not decoded."), region.width, region.height, sy0, bandY, bandH, ow, scale,
                                 shift.motion, frameWeight(shift), cpuSums!!)
@@ -196,11 +218,11 @@ internal object TiledMultiFrameSr {
 
                     val base = basePixels ?: error("Could not decode reference frame region.")
                     val gpuGatherSums = if (useGather && gpu != null) gpu.readAccumulation() else null
-                    val integerSums = if (useGather) null else cpuSums!!
-                    val floatingSums = if (useGather) gpuGatherSums ?: gatherSums!! else null
+                    val integerSums = if (useFloatFusion) null else cpuSums!!
+                    val floatingSums = if (useFloatFusion) gpuGatherSums ?: gatherSums!! else null
                     val row = ByteArray(ow * 3)
                     val plane = bandPixels
-                    if (useGather) {
+                    if (useFloatFusion) {
                         val sums = floatingSums!!
                         for (p in 0 until plane) {
                             val weight = sums[3 * plane + p]
@@ -221,7 +243,7 @@ internal object TiledMultiFrameSr {
                             }
                             sums[3 * plane + p] = 1f
                         }
-                        if (backProjectionFrames.size >= 2) {
+                        if (useGather && backProjectionFrames.size >= 2) {
                             progress("Back-projecting detail · 2 robust passes…")
                             RobustBackProjection.refineBand(
                                 sums, ow, bandH, bandY, scale, backProjectionFrames, 2
@@ -238,7 +260,7 @@ internal object TiledMultiFrameSr {
                                 val sourceY = (SrPixelGeometry.outputToSourceCoordinate(gy.toFloat(), scale) - baseY)
                                     .coerceIn(0f, (base.size / w - 1).toFloat())
                                 bilinearSample(base, w, base.size / w, sourceX, sourceY)
-                            } else if (useGather) {
+                            } else if (useFloatFusion) {
                                 val sums = floatingSums!!
                                 val r = AdaptiveGatherReconstruction.linearToSrgbByte(sums[p])
                                 val g = AdaptiveGatherReconstruction.linearToSrgbByte(sums[plane + p])
