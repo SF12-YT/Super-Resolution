@@ -27,6 +27,8 @@ internal class Gles31GatherBackend private constructor() : Closeable {
     private var context: EGLContext = EGL14.EGL_NO_CONTEXT
     private var program = 0
     private var frameTexture = 0
+    private var frameTextureWidth = 0
+    private var frameTextureHeight = 0
     private val buffers = IntArray(3)
     private var maxStorageBlockBytes = 0
     private var maxTextureSize = 0
@@ -47,6 +49,7 @@ internal class Gles31GatherBackend private constructor() : Closeable {
     private var uPreviewHeight = -1
     private var uFrameWeight = -1
     private var uIsReference = -1
+    private var uStatsOnly = -1
 
     init {
         createContext()
@@ -108,27 +111,48 @@ internal class Gles31GatherBackend private constructor() : Closeable {
         )
         GLES31.glBindBufferBase(GLES31.GL_SHADER_STORAGE_BUFFER, 2, buffers[2])
 
+        // Keep every declared SSBO binding valid during the reference-statistics pass.
+        GLES31.glBindBuffer(GLES31.GL_SHADER_STORAGE_BUFFER, buffers[1])
+        GLES31.glBufferData(
+            GLES31.GL_SHADER_STORAGE_BUFFER, 16,
+            ByteBuffer.allocateDirect(16).order(ByteOrder.nativeOrder()),
+            GLES31.GL_DYNAMIC_DRAW
+        )
+        GLES31.glBindBufferBase(GLES31.GL_SHADER_STORAGE_BUFFER, 1, buffers[1])
+
         GLES31.glUseProgram(program)
         GLES31.glUniform1i(uOutputWidth, width)
         GLES31.glUniform1i(uBandHeight, height)
         checkGl("GPU gather band allocation")
     }
 
-    fun setReferenceStats(stats: FloatArray) {
+    fun prepareReferenceStats(
+        referenceBitmap: Bitmap,
+        sourceRegionY: Int,
+        bandY: Int,
+        scale: Int,
+        sourceWidth: Int,
+        sourceHeight: Int
+    ) {
         makeCurrent()
-        require(stats.size == outputWidth * bandHeight * 4) {
-            "Reference-statistics buffer does not match the active output band."
-        }
-        val bytes = floatBuffer(stats)
-        GLES31.glBindBuffer(GLES31.GL_SHADER_STORAGE_BUFFER, buffers[2])
-        GLES31.glBufferData(
-            GLES31.GL_SHADER_STORAGE_BUFFER,
-            stats.size * 4,
-            bytes,
-            GLES31.GL_DYNAMIC_DRAW
-        )
+        uploadFrameTexture(referenceBitmap)
         GLES31.glBindBufferBase(GLES31.GL_SHADER_STORAGE_BUFFER, 2, buffers[2])
-        checkGl("GPU reference-statistics upload")
+        GLES31.glUseProgram(program)
+        GLES31.glUniform1i(uScale, scale)
+        GLES31.glUniform1i(uSourceWidth, sourceWidth)
+        GLES31.glUniform1i(uSourceHeight, sourceHeight)
+        GLES31.glUniform1i(uRegionY, sourceRegionY)
+        GLES31.glUniform1i(uBandY, bandY)
+        GLES31.glUniform1i(uStatsOnly, 1)
+        checkGl("GPU reference-statistics uniforms")
+        GLES31.glDispatchCompute(
+            ceil(outputWidth / 8.0).toInt(),
+            ceil(bandHeight / 8.0).toInt(),
+            1
+        )
+        checkGl("GPU reference-statistics dispatch")
+        GLES31.glMemoryBarrier(GLES31.GL_SHADER_STORAGE_BARRIER_BIT)
+        checkGl("GPU reference-statistics memory barrier")
     }
 
     fun accumulateFrame(
@@ -154,12 +178,7 @@ internal class Gles31GatherBackend private constructor() : Closeable {
             "Motion grid is malformed."
         }
 
-        GLES31.glBindTexture(GLES31.GL_TEXTURE_2D, frameTexture)
-        GLUtils.texImage2D(GLES31.GL_TEXTURE_2D, 0, bitmap, 0)
-        checkGl("GPU source-region upload")
-        GLES31.glBindImageTexture(
-            0, frameTexture, 0, false, 0, GLES31.GL_READ_ONLY, GLES31.GL_RGBA8
-        )
+        uploadFrameTexture(bitmap)
 
         GLES31.glBindBuffer(GLES31.GL_SHADER_STORAGE_BUFFER, buffers[1])
         GLES31.glBufferData(
@@ -184,6 +203,7 @@ internal class Gles31GatherBackend private constructor() : Closeable {
         GLES31.glUniform1i(uPreviewHeight, previewHeight)
         GLES31.glUniform1f(uFrameWeight, frameWeight)
         GLES31.glUniform1i(uIsReference, if (isReference) 1 else 0)
+        GLES31.glUniform1i(uStatsOnly, 0)
         checkGl("GPU gather uniforms")
 
         GLES31.glDispatchCompute(
@@ -195,6 +215,24 @@ internal class Gles31GatherBackend private constructor() : Closeable {
         GLES31.glMemoryBarrier(GLES31.GL_SHADER_STORAGE_BARRIER_BIT)
         checkGl("GPU gather memory barrier")
         GLES31.glBindTexture(GLES31.GL_TEXTURE_2D, 0)
+    }
+
+    private fun uploadFrameTexture(bitmap: Bitmap) {
+        require(bitmap.width <= maxTextureSize && bitmap.height <= maxTextureSize) {
+            "Source region exceeds this GPU's maximum texture dimensions."
+        }
+        GLES31.glBindTexture(GLES31.GL_TEXTURE_2D, frameTexture)
+        if (bitmap.width == frameTextureWidth && bitmap.height == frameTextureHeight) {
+            GLUtils.texSubImage2D(GLES31.GL_TEXTURE_2D, 0, 0, 0, bitmap)
+        } else {
+            GLUtils.texImage2D(GLES31.GL_TEXTURE_2D, 0, bitmap, 0)
+            frameTextureWidth = bitmap.width
+            frameTextureHeight = bitmap.height
+        }
+        checkGl("GPU source-region upload")
+        GLES31.glBindImageTexture(
+            0, frameTexture, 0, false, 0, GLES31.GL_READ_ONLY, GLES31.GL_RGBA8
+        )
     }
 
     fun readAccumulation(): FloatArray {
@@ -347,11 +385,12 @@ internal class Gles31GatherBackend private constructor() : Closeable {
         uPreviewHeight = GLES31.glGetUniformLocation(linked, "uPreviewHeight")
         uFrameWeight = GLES31.glGetUniformLocation(linked, "uFrameWeight")
         uIsReference = GLES31.glGetUniformLocation(linked, "uIsReference")
+        uStatsOnly = GLES31.glGetUniformLocation(linked, "uStatsOnly")
         check(
             listOf(
                 uOutputWidth, uBandHeight, uScale, uSourceWidth, uSourceHeight,
                 uRegionY, uBandY, uGridColumns, uGridRows, uPreviewWidth, uPreviewHeight,
-                uFrameWeight, uIsReference
+                uFrameWeight, uIsReference, uStatsOnly
             ).all { it >= 0 }
         ) { "GPU gather shader is missing required uniforms." }
         return linked
@@ -423,6 +462,7 @@ internal class Gles31GatherBackend private constructor() : Closeable {
             uniform int uPreviewHeight;
             uniform float uFrameWeight;
             uniform int uIsReference;
+            uniform int uStatsOnly;
 
             float toLinearChannel(float value) {
                 return value <= 0.04045 ? value / 12.92
@@ -501,12 +541,38 @@ internal class Gles31GatherBackend private constructor() : Closeable {
                 float referenceX = (float(outputPosition.x) + 0.5) / float(uScale) - 0.5;
                 float referenceY = (float(outputPosition.y) + float(uBandY) + 0.5) / float(uScale) - 0.5;
                 vec2 referencePosition = vec2(referenceX, referenceY);
+                ivec2 sourceSize = imageSize(uFrame);
+                float localReferenceY = referenceY - float(uRegionY);
+
+                if (uStatsOnly != 0) {
+                    vec3 referenceEncoded = sampleEncoded(
+                        vec2(referenceX, localReferenceY), sourceSize
+                    );
+                    vec3 referenceLinear = toLinear(referenceEncoded);
+                    ivec2 referenceCenter = ivec2(floor(vec2(referenceX, localReferenceY) + 0.5));
+                    float meanLuma = 0.0;
+                    float meanSquaredLuma = 0.0;
+                    for (int ky = -1; ky <= 1; ++ky) {
+                        for (int kx = -1; kx <= 1; ++kx) {
+                            vec3 neighbor = loadClamped(
+                                referenceCenter + ivec2(kx, ky), sourceSize
+                            );
+                            float neighborLuma = luma(neighbor);
+                            meanLuma += neighborLuma;
+                            meanSquaredLuma += neighborLuma * neighborLuma;
+                        }
+                    }
+                    meanLuma /= 9.0;
+                    meanSquaredLuma /= 9.0;
+                    float localStd = sqrt(max(0.0, meanSquaredLuma - meanLuma * meanLuma));
+                    referenceStats[outputIndex] = vec4(referenceLinear, localStd);
+                    return;
+                }
+
                 vec4 motion = sampleMotion(referencePosition);
                 float sourceX = referenceX + motion.x;
                 float sourceY = referenceY + motion.y;
                 float localSourceY = sourceY - float(uRegionY);
-
-                ivec2 sourceSize = imageSize(uFrame);
                 ivec2 center = ivec2(floor(vec2(sourceX, localSourceY) + 0.5));
                 vec3 sampleColors[9];
                 float sampleLumas[9];
