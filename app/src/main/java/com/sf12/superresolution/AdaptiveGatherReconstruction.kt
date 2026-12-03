@@ -44,11 +44,11 @@ internal object AdaptiveGatherReconstruction {
     ): FloatArray {
         val stats = FloatArray(outputWidth * bandHeight * 4)
         IntStream.range(0, bandHeight).parallel().forEach { outputY ->
-            val referenceY = (bandY + outputY + 0.5f) / scale - 0.5f
+            val referenceY = SrPixelGeometry.outputToSourceCoordinate((bandY + outputY).toFloat(), scale)
             val localY = referenceY - regionY
             val centerY = referenceY.roundToInt() - regionY
             for (x in 0 until outputWidth) {
-                val referenceX = (x + 0.5f) / scale - 0.5f
+                val referenceX = SrPixelGeometry.outputToSourceCoordinate(x.toFloat(), scale)
                 val color = sampleEncoded(pixels, width, height, referenceX, localY)
                 val base = (outputY * outputWidth + x) * 4
                 stats[base] = srgbToLinear[(color shr 16) and 255]
@@ -98,7 +98,7 @@ internal object AdaptiveGatherReconstruction {
         val plane = outputWidth * bandHeight
         IntStream.range(0, bandHeight).parallel().forEach { outputY ->
             val globalOutputY = bandY + outputY
-            val referenceY = (globalOutputY + 0.5f) / scale - 0.5f
+            val referenceY = SrPixelGeometry.outputToSourceCoordinate(globalOutputY.toFloat(), scale)
             val sampleColors = IntArray(9)
             val sampleLumas = FloatArray(9)
             val motionValues = FloatArray(3)
