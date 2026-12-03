@@ -127,8 +127,8 @@ internal object OpenCvBurstAligner {
                     flowY = grid.second
                     confidence = grid.third
                 } else {
-                    val columns = max(2, min(40, (width - 1) / FLOW_GRID_STEP + 1))
-                    val rows = max(2, min(30, (height - 1) / FLOW_GRID_STEP + 1))
+                    val columns = max(2, min(FLOW_GRID_MAX_COLUMNS, (width - 1) / FLOW_GRID_STEP + 1))
+                    val rows = max(2, min(FLOW_GRID_MAX_ROWS, (height - 1) / FLOW_GRID_STEP + 1))
                     flowX = FloatArray(columns * rows)
                     flowY = FloatArray(columns * rows)
                     confidence = FloatArray(columns * rows) { 1f }
@@ -455,4 +455,6 @@ internal object OpenCvBurstAligner {
     }
 
     private const val FLOW_GRID_STEP = 4
+    private const val FLOW_GRID_MAX_COLUMNS = 128
+    private const val FLOW_GRID_MAX_ROWS = 96
 }
