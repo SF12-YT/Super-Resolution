@@ -185,7 +185,7 @@ internal object OpenCvBurstAligner {
     }
 
     private fun estimateFeatureTransform(reference: Mat, source: Mat): FeatureSeed? {
-        val orb = ORB.create(1100)
+        val orb = ORB.create(1800)
         val keypointsReference = MatOfKeyPoint()
         val keypointsSource = MatOfKeyPoint()
         val descriptorsReference = Mat()
@@ -225,7 +225,7 @@ internal object OpenCvBurstAligner {
             to.fromList(toPoints)
 
             estimated = Calib3d.estimateAffinePartial2D(
-                from, to, inlierMask, Calib3d.RANSAC, 3.0, 1200, 0.99, 10
+                from, to, inlierMask, Calib3d.RANSAC, 1.75, 2000, 0.995, 12
             )
             if (estimated.empty()) return null
 
@@ -330,7 +330,7 @@ internal object OpenCvBurstAligner {
         val width = reference.cols()
         val height = reference.rows()
         val zero = FloatArray(width * height * 2)
-        val engine = DISOpticalFlow.create(DISOpticalFlow.PRESET_FAST)
+        val engine = DISOpticalFlow.create(DISOpticalFlow.PRESET_MEDIUM)
         return try {
             engine.setUseMeanNormalization(true)
             engine.setUseSpatialPropagation(true)
@@ -370,11 +370,12 @@ internal object OpenCvBurstAligner {
             for (gx in 0 until columns) {
                 val x = gx * (width - 1f) / (columns - 1)
                 val index = gy * columns + gx
-                val pixel = y.roundToInt().coerceIn(0, height - 1) * width +
-                    x.roundToInt().coerceIn(0, width - 1)
-                val offset = pixel * 2
-                val fx = forward[offset]
-                val fy = forward[offset + 1]
+                // Sample the dense flow continuously at each motion-grid node.
+                // Rounding here quantised sub-pixel motion before it reached the
+                // full-resolution sampler and could leave visible double edges.
+                val sampledForward = sampleFlow(forward, width, height, x, y)
+                val fx = sampledForward.first
+                val fy = sampledForward.second
                 dx[index] = fx
                 dy[index] = fy
 
@@ -391,7 +392,7 @@ internal object OpenCvBurstAligner {
                 val reverse = sampleFlow(backward, width, height, qx, qy)
                 val fbError = hypot(fx + reverse.first, fy + reverse.second)
                 val warpedLuma = sampleByte(alignedBytes, width, height, qx, qy)
-                val referenceLuma = referenceBytes[pixel].toInt() and 255
+                val referenceLuma = sampleByte(referenceBytes, width, height, x, y)
                 val photometricError = abs(warpedLuma - referenceLuma)
                 val fbConfidence = exp(-0.5f * (fbError / 1.5f) * (fbError / 1.5f))
                 val photoConfidence = exp(-0.5f * (photometricError / 26f) * (photometricError / 26f))
@@ -453,5 +454,5 @@ internal object OpenCvBurstAligner {
             abs(matrix[5]) <= height * 0.35f
     }
 
-    private const val FLOW_GRID_STEP = 12
+    private const val FLOW_GRID_STEP = 4
 }
