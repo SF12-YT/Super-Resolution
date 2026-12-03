@@ -455,6 +455,8 @@ internal object OpenCvBurstAligner {
     }
 
     private const val FLOW_GRID_STEP = 4
-    private const val FLOW_GRID_MAX_COLUMNS = 128
-    private const val FLOW_GRID_MAX_ROWS = 96
+    // The 2× alignment-preview experiment needs twice the local sampling density.
+    // At the original 512 px preview size these limits retain the existing 128 × 96 grid.
+    private const val FLOW_GRID_MAX_COLUMNS = 256
+    private const val FLOW_GRID_MAX_ROWS = 192
 }
