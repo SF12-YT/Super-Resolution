@@ -31,7 +31,7 @@ internal class Gles31GatherBackend private constructor() : Closeable {
     private var frameTextureWidth = 0
     private var frameTextureHeight = 0
     private val buffers = IntArray(3)
-    private var maxStorageBlockBytes = 0
+    private var maxStorageBlockBytes = 0L
     private var maxTextureSize = 0
     private var outputWidth = 0
     private var bandHeight = 0
@@ -61,12 +61,15 @@ internal class Gles31GatherBackend private constructor() : Closeable {
             frameTexture = textureIds[0]
             GLES31.glGenBuffers(buffers.size, buffers, 0)
 
-            val limit = IntArray(1)
-            GLES31.glGetIntegerv(GL_MAX_SHADER_STORAGE_BLOCK_SIZE, limit, 0)
-            maxStorageBlockBytes = limit[0]
-            GLES31.glGetIntegerv(GLES31.GL_MAX_TEXTURE_SIZE, limit, 0)
-            maxTextureSize = limit[0]
-            check(maxStorageBlockBytes > 0 && maxTextureSize > 0) {
+            // ES 3.1 defines this storage-block limit as a 64-bit query.
+            val storageLimit = LongArray(1)
+            GLES30.glGetInteger64v(GL_MAX_SHADER_STORAGE_BLOCK_SIZE, storageLimit, 0)
+            maxStorageBlockBytes = storageLimit[0]
+            val textureLimit = IntArray(1)
+            GLES31.glGetIntegerv(GLES31.GL_MAX_TEXTURE_SIZE, textureLimit, 0)
+            maxTextureSize = textureLimit[0]
+            checkGl("GPU capability queries")
+            check(maxStorageBlockBytes > 0L && maxTextureSize > 0) {
                 "GPU storage and texture limits could not be queried."
             }
 
@@ -238,10 +241,11 @@ internal class Gles31GatherBackend private constructor() : Closeable {
             frameTextureWidth = bitmap.width
             frameTextureHeight = bitmap.height
         }
-        checkGl("GPU source-region upload")
+        checkGl("GPU source texture upload")
         GLES31.glBindImageTexture(
             0, frameTexture, 0, false, 0, GLES31.GL_READ_ONLY, GLES31.GL_RGBA8
         )
+        checkGl("GPU source image binding")
     }
 
     fun readAccumulation(): FloatArray {
@@ -470,9 +474,14 @@ internal class Gles31GatherBackend private constructor() : Closeable {
     }
 
     private fun checkGl(stage: String) {
-        val error = GLES31.glGetError()
-        check(error == GLES31.GL_NO_ERROR) {
-            "$stage failed with OpenGL error 0x${Integer.toHexString(error)}."
+        val errors = ArrayList<Int>(2)
+        repeat(16) {
+            val error = GLES31.glGetError()
+            if (error != GLES31.GL_NO_ERROR) errors += error
+        }
+        check(errors.isEmpty()) {
+            "$stage failed with OpenGL error(s) " +
+                errors.joinToString { "0x${Integer.toHexString(it)}" } + "."
         }
     }
 
