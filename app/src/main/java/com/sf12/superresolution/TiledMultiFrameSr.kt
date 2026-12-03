@@ -50,12 +50,25 @@ internal object TiledMultiFrameSr {
 
         val useGather = mode == ReconstructionMode.ADAPTIVE_GATHER || mode == ReconstructionMode.GLOBAL_ONLY
         val referenceIndex = alignments.first().referenceIndex
-        val gpu: Gles31SplatBackend? = null
-        val backendName = when (mode) {
-            ReconstructionMode.REFERENCE_ONLY -> "DIAGNOSTIC · reference-only bilinear"
-            ReconstructionMode.GLOBAL_ONLY -> "DIAGNOSTIC · global ORB/ECC + adaptive gather"
-            ReconstructionMode.ADAPTIVE_GATHER -> "CPU · tile-motion gather + 2-pass back-projection"
-            ReconstructionMode.SCATTER_BASELINE -> "CPU · original bilinear scatter baseline"
+        var gpu: Gles31GatherBackend? = if (useGather && !referenceOnly) {
+            Gles31GatherBackend.createOrNull()
+        } else null
+        if (gpu != null && !gpu.canHandleBand(ow, min(BAND_HEIGHT, oh))) {
+            gpu.close()
+            gpu = null
+        }
+        val backendName = when {
+            gpu != null && mode == ReconstructionMode.GLOBAL_ONLY ->
+                "GPU · global ORB/ECC + adaptive gather + CPU back-projection"
+            gpu != null ->
+                "GPU · motion-aware adaptive gather + CPU back-projection"
+            mode == ReconstructionMode.REFERENCE_ONLY ->
+                "DIAGNOSTIC · reference-only bilinear"
+            mode == ReconstructionMode.GLOBAL_ONLY ->
+                "CPU · global ORB/ECC + adaptive gather + CPU back-projection"
+            mode == ReconstructionMode.ADAPTIVE_GATHER ->
+                "CPU · motion-aware adaptive gather + CPU back-projection"
+            else -> "CPU · corrected bilinear scatter"
         }
         val processingOrder = if (referenceOnly) listOf(referenceIndex)
             else listOf(referenceIndex) + accepted.filter { it != referenceIndex }
@@ -117,16 +130,21 @@ internal object TiledMultiFrameSr {
                             basePixels = input
                             baseY = sy0
                             if (useGather) {
-                                referenceStats = AdaptiveGatherReconstruction.buildReferenceStats(
+                                        referenceStats = AdaptiveGatherReconstruction.buildReferenceStats(
                                     input, region.width, region.height, sy0, bandY, bandH, ow, scale
                                 )
+                                gpu?.setReferenceStats(referenceStats!!)
                             }
                         }
 
                         if (referenceOnly) {
                             // The baseline deliberately bypasses registration, fusion and back-projection.
                         } else if (gpu != null) {
-                            gpu.accumulate(region, sy0, bandY, scale, shift.dx, shift.dy, frameWeight(shift))
+                            gpu.accumulateFrame(
+                                region, sy0, bandY, scale, w, h, frameWeight(shift),
+                                i == referenceIndex, shift.motion.toGpuGrid(),
+                                shift.motion.gpuGridColumns, shift.motion.gpuGridRows
+                            )
                         } else if (useGather) {
                             AdaptiveGatherReconstruction.accumulateFrame(
                                 input, region.width, region.height, sy0, bandY, ow, bandH, scale,
@@ -149,8 +167,9 @@ internal object TiledMultiFrameSr {
                     }
 
                     val base = basePixels ?: error("Could not decode reference frame region.")
-                    val integerSums = if (useGather) null else gpu?.readAccumulation() ?: cpuSums!!
-                    val floatingSums = if (useGather) gatherSums!! else null
+                    val gpuGatherSums = if (useGather && gpu != null) gpu.readAccumulation() else null
+                    val integerSums = if (useGather) null else cpuSums!!
+                    val floatingSums = if (useGather) gpuGatherSums ?: gatherSums!! else null
                     val row = ByteArray(ow * 3)
                     val plane = bandPixels
                     if (useGather) {
