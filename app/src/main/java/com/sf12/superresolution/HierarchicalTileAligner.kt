@@ -103,6 +103,33 @@ internal class SrMotionField(
         return SrMotionSample(values[0], values[1], values[2])
     }
 
+    /**
+     * Pack the fully composed reference-to-source displacement field for GPU
+     * sampling. Each RGBA node stores source-pixel dx, dy and confidence.
+     */
+    fun toGpuGrid(): FloatArray {
+        val packed = FloatArray(columns * rows * 4)
+        val sample = FloatArray(3)
+        for (gy in 0 until rows) {
+            val previewY = if (rows > 1) gy * (previewHeight - 1f) / (rows - 1) else (previewHeight - 1f) * 0.5f
+            val referenceY = previewY * max(1f, sourceHeight - 1f) / max(1f, previewHeight - 1f)
+            for (gx in 0 until columns) {
+                val previewX = if (columns > 1) gx * (previewWidth - 1f) / (columns - 1) else (previewWidth - 1f) * 0.5f
+                val referenceX = previewX * max(1f, sourceWidth - 1f) / max(1f, previewWidth - 1f)
+                sampleInto(referenceX, referenceY, sample)
+                val index = (gy * columns + gx) * 4
+                packed[index] = sample[0]
+                packed[index + 1] = sample[1]
+                packed[index + 2] = sample[2]
+                packed[index + 3] = 0f
+            }
+        }
+        return packed
+    }
+
+    internal val gpuGridColumns: Int get() = columns
+    internal val gpuGridRows: Int get() = rows
+
     private fun localSample(values: FloatArray, previewX: Float, previewY: Float): Float {
         val gridX = if (columns > 1) {
             ((previewX - originX) / spacingX).coerceIn(0f, (columns - 1).toFloat())
