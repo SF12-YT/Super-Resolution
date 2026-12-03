@@ -147,10 +147,13 @@ internal object TiledMultiFrameSr {
                             basePixels = input
                             baseY = sy0
                             if (useGather) {
-                                referenceStats = AdaptiveGatherReconstruction.buildReferenceStats(
-                                    input, region.width, region.height, sy0, bandY, bandH, ow, scale
-                                )
-                                gpu?.setReferenceStats(referenceStats!!)
+                                if (gpu != null) {
+                                    gpu.prepareReferenceStats(region, sy0, bandY, scale, w, h)
+                                } else {
+                                    referenceStats = AdaptiveGatherReconstruction.buildReferenceStats(
+                                        input, region.width, region.height, sy0, bandY, bandH, ow, scale
+                                    )
+                                }
                             }
                         }
 
