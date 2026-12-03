@@ -40,22 +40,27 @@ internal object TiledMultiFrameSr {
         val oh = Math.multiplyExact(h, scale)
 
         progress("Finding the sharpest reference and aligning the burst…")
-        val alignments = analyse(resolver, frames, progress)
+        val referenceOnly = mode == ReconstructionMode.REFERENCE_ONLY
+        val denseFlow = mode != ReconstructionMode.GLOBAL_ONLY && !referenceOnly
+        val alignments = analyse(resolver, frames, denseFlow, progress)
         val accepted = alignments.indices.filter { alignments[it].accepted }
-        require(accepted.size >= 2) { "Only ${accepted.size} frames aligned reliably. Try a steadier burst." }
+        require(accepted.size >= if (referenceOnly) 1 else 2) {
+            "Only ${accepted.size} frames aligned reliably. Try a steadier burst."
+        }
 
         // Keep reconstruction on the CPU while the GLES backend is under investigation.
         // The two CPU methods remain selectable so the output-centric gather can be compared
         // against the previous scatter implementation on exactly the same input burst.
         val useGather = mode == ReconstructionMode.ADAPTIVE_GATHER
+        val referenceIndex = alignments.first().referenceIndex
         val gpu: Gles31SplatBackend? = null
         val backendName = if (useGather) {
             "CPU · tile-motion gather + 2-pass back-projection"
         } else {
             "CPU · original bilinear scatter baseline"
         }
-        val referenceIndex = alignments.first().referenceIndex
-        val processingOrder = listOf(referenceIndex) + accepted.filter { it != referenceIndex }
+        val processingOrder = if (referenceOnly) listOf(referenceIndex)
+            else listOf(referenceIndex) + accepted.filter { it != referenceIndex }
         val backProjectionIndices = if (useGather) {
             (listOf(referenceIndex) + accepted.filter { it != referenceIndex }
                 .sortedByDescending { alignments[it].score * alignments[it].motion.averageConfidence })
@@ -120,7 +125,9 @@ internal object TiledMultiFrameSr {
                             }
                         }
 
-                        if (gpu != null) {
+                        if (referenceOnly) {
+                            // The baseline deliberately bypasses registration, fusion and back-projection.
+                        } else if (gpu != null) {
                             gpu.accumulate(region, sy0, bandY, scale, shift.dx, shift.dy, frameWeight(shift))
                         } else if (useGather) {
                             AdaptiveGatherReconstruction.accumulateFrame(
@@ -181,7 +188,12 @@ internal object TiledMultiFrameSr {
                         var at = 0
                         for (x in 0 until ow) {
                             val p = y * ow + x
-                            val rgb = if (useGather) {
+                            val rgb = if (referenceOnly) {
+                                val sourceX = ((x + 0.5f) / scale - 0.5f).coerceIn(0f, (w - 1).toFloat())
+                                val sourceY = ((gy + 0.5f) / scale - 0.5f - baseY)
+                                    .coerceIn(0f, (base.size / w - 1).toFloat())
+                                bilinearSample(base, w, base.size / w, sourceX, sourceY)
+                            } else if (useGather) {
                                 val sums = floatingSums!!
                                 val r = AdaptiveGatherReconstruction.linearToSrgbByte(sums[p])
                                 val g = AdaptiveGatherReconstruction.linearToSrgbByte(sums[plane + p])
@@ -237,7 +249,12 @@ internal object TiledMultiFrameSr {
     )
     private data class Preview(val gray: FloatArray, val width: Int, val height: Int, val sharpness: Float)
 
-    private fun analyse(resolver: ContentResolver, frames: List<SrFrame>, progress: (String) -> Unit): List<ShiftSet> {
+    private fun analyse(
+        resolver: ContentResolver,
+        frames: List<SrFrame>,
+        denseFlow: Boolean,
+        progress: (String) -> Unit
+    ): List<ShiftSet> {
         var refIndex = 0
         var ref: Preview? = null
         frames.forEachIndexed { i, frame ->
@@ -268,7 +285,7 @@ internal object TiledMultiFrameSr {
                     progress("Aligning frame " + (i + 1) + "/" + frames.size + " · ORB/RANSAC + ECC + DIS flow…")
                     val estimate = OpenCvBurstAligner.estimate(
                         reference.gray, candidate.gray, candidate.width, candidate.height,
-                        frame.width, frame.height
+                        frame.width, frame.height, denseFlow
                     )
                     val accepted = (estimate.score >= 0.10f || estimate.inliers >= 6) &&
                         estimate.rotationDegrees.isFinite() &&
