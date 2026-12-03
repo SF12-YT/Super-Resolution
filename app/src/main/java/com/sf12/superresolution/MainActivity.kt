@@ -190,20 +190,28 @@ class MainActivity : ComponentActivity() {
                     SegmentedButton(selected = factor == 2, onClick = { factor = 2 }, shape = SegmentedButtonDefaults.itemShape(0, 2)) { Text("2×") }
                     SegmentedButton(selected = factor == 3, onClick = { factor = 3 }, shape = SegmentedButtonDefaults.itemShape(1, 2)) { Text("3×") }
                 }
-                Text("Fusion method", style = MaterialTheme.typography.titleSmall)
-                SingleChoiceSegmentedButtonRow {
-                    SegmentedButton(
-                        selected = reconstructionMode == ReconstructionMode.ADAPTIVE_GATHER,
-                        onClick = { reconstructionMode = ReconstructionMode.ADAPTIVE_GATHER },
-                        shape = SegmentedButtonDefaults.itemShape(0, 2)
-                    ) { Text("Adaptive gather") }
-                    SegmentedButton(
-                        selected = reconstructionMode == ReconstructionMode.SCATTER_BASELINE,
-                        onClick = { reconstructionMode = ReconstructionMode.SCATTER_BASELINE },
-                        shape = SegmentedButtonDefaults.itemShape(1, 2)
-                    ) { Text("Scatter baseline") }
+                Text("Diagnostic path", style = MaterialTheme.typography.titleSmall)
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    ReconstructionMode.values().forEach { option ->
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            RadioButton(
+                                selected = reconstructionMode == option,
+                                onClick = { reconstructionMode = option },
+                                enabled = !busy
+                            )
+                            Text(option.label, style = MaterialTheme.typography.bodyMedium)
+                        }
+                    }
                 }
-                Text("Registration uses ORB feature matches with RANSAC similarity estimation, multi-scale ECC refinement, then DIS dense optical flow with forward/backward and photometric confidence. Adaptive gather fuses only confidence-weighted aligned samples before robust back-projection.", style = MaterialTheme.typography.bodySmall)
+                Text(
+                    when (reconstructionMode) {
+                        ReconstructionMode.REFERENCE_ONLY -> "Bilinear upscale of the sharpest single frame. No burst fusion; this is the baseline."
+                        ReconstructionMode.GLOBAL_ONLY -> "ORB/RANSAC + ECC global alignment. Dense DIS flow is disabled."
+                        ReconstructionMode.ADAPTIVE_GATHER -> "Full ORB/ECC/DIS alignment, adaptive gather fusion and robust back-projection."
+                        ReconstructionMode.SCATTER_BASELINE -> "Full ORB/ECC/DIS alignment with the original scatter fusion."
+                    },
+                    style = MaterialTheme.typography.bodySmall
+                )
                 Text("3× from a 4032 × 3024 source creates a 12096 × 9072 image. PNG output can be large; choose a destination with sufficient free space.", style = MaterialTheme.typography.bodySmall)
                 Button(
                     onClick = { saver.launch("super-resolution-${System.currentTimeMillis()}.png") },
