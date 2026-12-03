@@ -50,12 +50,17 @@ internal object TiledMultiFrameSr {
 
         val useGather = mode == ReconstructionMode.ADAPTIVE_GATHER || mode == ReconstructionMode.GLOBAL_ONLY
         val referenceIndex = alignments.first().referenceIndex
+        var gpuFallbackReason: String? = null
         var gpu: Gles31GatherBackend? = if (useGather && !referenceOnly) {
             Gles31GatherBackend.createOrNull()
         } else null
+        if (useGather && !referenceOnly && gpu == null) {
+            gpuFallbackReason = Gles31GatherBackend.lastInitialisationError ?: "GPU context unavailable"
+        }
         if (gpu != null && !gpu.canHandleBand(ow, min(BAND_HEIGHT, oh))) {
             gpu.close()
             gpu = null
+            gpuFallbackReason = "output band exceeds GPU storage limits"
         }
         val backendName = when {
             gpu != null && mode == ReconstructionMode.GLOBAL_ONLY ->
@@ -68,6 +73,12 @@ internal object TiledMultiFrameSr {
                 "CPU · global ORB/ECC + adaptive gather + CPU back-projection"
             mode == ReconstructionMode.ADAPTIVE_GATHER ->
                 "CPU · motion-aware adaptive gather + CPU back-projection"
+            mode == ReconstructionMode.ADAPTIVE_GATHER ->
+                "CPU · motion-aware adaptive gather + CPU back-projection" +
+                    (gpuFallbackReason?.let { " · GPU fallback: $it" } ?: "")
+            mode == ReconstructionMode.GLOBAL_ONLY ->
+                "CPU · global ORB/ECC + adaptive gather + CPU back-projection" +
+                    (gpuFallbackReason?.let { " · GPU fallback: $it" } ?: "")
             else -> "CPU · corrected bilinear scatter"
         }
         val processingOrder = if (referenceOnly) listOf(referenceIndex)
