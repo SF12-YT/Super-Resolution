@@ -190,8 +190,8 @@ internal object TiledMultiFrameSr {
                             } else {
                                 val x = p % ow
                                 val y = p / ow
-                                val sourceX = ((x + 0.5f) / scale - 0.5f).coerceIn(0f, (w - 1).toFloat())
-                                val sourceY = ((bandY + y + 0.5f) / scale - 0.5f - baseY)
+                                val sourceX = SrPixelGeometry.outputToSourceCoordinate(x.toFloat(), scale).coerceIn(0f, (w - 1).toFloat())
+                                val sourceY = (SrPixelGeometry.outputToSourceCoordinate((bandY + y).toFloat(), scale) - baseY)
                                     .coerceIn(0f, (base.size / w - 1).toFloat())
                                 val rgb = bilinearSample(base, w, base.size / w, sourceX, sourceY)
                                 sums[p] = AdaptiveGatherReconstruction.srgbToLinearByte((rgb shr 16) and 255)
@@ -214,7 +214,7 @@ internal object TiledMultiFrameSr {
                             val p = y * ow + x
                             val rgb = if (referenceOnly) {
                                 val sourceX = ((x + 0.5f) / scale - 0.5f).coerceIn(0f, (w - 1).toFloat())
-                                val sourceY = ((gy + 0.5f) / scale - 0.5f - baseY)
+                                val sourceY = (SrPixelGeometry.outputToSourceCoordinate(gy.toFloat(), scale) - baseY)
                                     .coerceIn(0f, (base.size / w - 1).toFloat())
                                 bilinearSample(base, w, base.size / w, sourceX, sourceY)
                             } else if (useGather) {
@@ -454,8 +454,8 @@ internal object TiledMultiFrameSr {
 
             val c = pixels[y * sw + x]
             // Match the inverse pixel-centre mapping used by gather and back-projection.
-            val px = (referenceX + 0.5f) * scale - 0.5f
-            val py = (referenceY + 0.5f) * scale - 0.5f - bandY
+            val px = SrPixelGeometry.sourceToOutputCoordinate(referenceX, scale)
+            val py = SrPixelGeometry.sourceToOutputCoordinate(referenceY, scale) - bandY
             val ix = floor(px).toInt()
             val iy = floor(py).toInt()
             val fx = px - ix
