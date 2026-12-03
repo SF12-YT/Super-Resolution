@@ -53,29 +53,37 @@ internal class Gles31GatherBackend private constructor() : Closeable {
     private var uStatsOnly = -1
 
     init {
-        createContext()
-        program = createProgram()
-        val textureIds = IntArray(1)
-        GLES31.glGenTextures(1, textureIds, 0)
-        frameTexture = textureIds[0]
-        GLES31.glGenBuffers(buffers.size, buffers, 0)
+        try {
+            createContext()
+            program = createProgram()
+            val textureIds = IntArray(1)
+            GLES31.glGenTextures(1, textureIds, 0)
+            frameTexture = textureIds[0]
+            GLES31.glGenBuffers(buffers.size, buffers, 0)
 
-        val limit = IntArray(1)
-        GLES31.glGetIntegerv(GL_MAX_SHADER_STORAGE_BLOCK_SIZE, limit, 0)
-        maxStorageBlockBytes = limit[0]
-        GLES31.glGetIntegerv(GLES31.GL_MAX_TEXTURE_SIZE, limit, 0)
-        maxTextureSize = limit[0]
-        check(maxStorageBlockBytes > 0 && maxTextureSize > 0) {
-            "GPU storage and texture limits could not be queried."
+            val limit = IntArray(1)
+            GLES31.glGetIntegerv(GL_MAX_SHADER_STORAGE_BLOCK_SIZE, limit, 0)
+            maxStorageBlockBytes = limit[0]
+            GLES31.glGetIntegerv(GLES31.GL_MAX_TEXTURE_SIZE, limit, 0)
+            maxTextureSize = limit[0]
+            check(maxStorageBlockBytes > 0 && maxTextureSize > 0) {
+                "GPU storage and texture limits could not be queried."
+            }
+
+            GLES31.glBindTexture(GLES31.GL_TEXTURE_2D, frameTexture)
+            GLES31.glTexParameteri(GLES31.GL_TEXTURE_2D, GLES31.GL_TEXTURE_MIN_FILTER, GLES31.GL_NEAREST)
+            GLES31.glTexParameteri(GLES31.GL_TEXTURE_2D, GLES31.GL_TEXTURE_MAG_FILTER, GLES31.GL_NEAREST)
+            GLES31.glTexParameteri(GLES31.GL_TEXTURE_2D, GLES31.GL_TEXTURE_WRAP_S, GLES31.GL_CLAMP_TO_EDGE)
+            GLES31.glTexParameteri(GLES31.GL_TEXTURE_2D, GLES31.GL_TEXTURE_WRAP_T, GLES31.GL_CLAMP_TO_EDGE)
+            GLES31.glBindTexture(GLES31.GL_TEXTURE_2D, 0)
+            checkGl("GPU gather initialisation")
+        } catch (error: Throwable) {
+            // Constructor failures can happen after EGL has already been created.
+            // Release partial resources here because the factory never receives
+            // an instance when construction itself throws.
+            runCatching { close() }
+            throw error
         }
-
-        GLES31.glBindTexture(GLES31.GL_TEXTURE_2D, frameTexture)
-        GLES31.glTexParameteri(GLES31.GL_TEXTURE_2D, GLES31.GL_TEXTURE_MIN_FILTER, GLES31.GL_NEAREST)
-        GLES31.glTexParameteri(GLES31.GL_TEXTURE_2D, GLES31.GL_TEXTURE_MAG_FILTER, GLES31.GL_NEAREST)
-        GLES31.glTexParameteri(GLES31.GL_TEXTURE_2D, GLES31.GL_TEXTURE_WRAP_S, GLES31.GL_CLAMP_TO_EDGE)
-        GLES31.glTexParameteri(GLES31.GL_TEXTURE_2D, GLES31.GL_TEXTURE_WRAP_T, GLES31.GL_CLAMP_TO_EDGE)
-        GLES31.glBindTexture(GLES31.GL_TEXTURE_2D, 0)
-        checkGl("GPU gather initialisation")
     }
 
     fun canHandleBand(width: Int, height: Int): Boolean {
