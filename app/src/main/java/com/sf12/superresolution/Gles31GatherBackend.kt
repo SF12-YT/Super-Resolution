@@ -43,6 +43,8 @@ internal class Gles31GatherBackend private constructor() : Closeable {
     private var uBandY = -1
     private var uGridColumns = -1
     private var uGridRows = -1
+    private var uPreviewWidth = -1
+    private var uPreviewHeight = -1
     private var uFrameWeight = -1
     private var uIsReference = -1
 
@@ -140,7 +142,9 @@ internal class Gles31GatherBackend private constructor() : Closeable {
         isReference: Boolean,
         motionGrid: FloatArray,
         gridColumns: Int,
-        gridRows: Int
+        gridRows: Int,
+        previewWidth: Int,
+        previewHeight: Int
     ) {
         makeCurrent()
         require(bitmap.width <= maxTextureSize && bitmap.height <= maxTextureSize) {
@@ -176,6 +180,8 @@ internal class Gles31GatherBackend private constructor() : Closeable {
         GLES31.glUniform1i(uBandY, bandY)
         GLES31.glUniform1i(uGridColumns, gridColumns)
         GLES31.glUniform1i(uGridRows, gridRows)
+        GLES31.glUniform1i(uPreviewWidth, previewWidth)
+        GLES31.glUniform1i(uPreviewHeight, previewHeight)
         GLES31.glUniform1f(uFrameWeight, frameWeight)
         GLES31.glUniform1i(uIsReference, if (isReference) 1 else 0)
         checkGl("GPU gather uniforms")
@@ -322,12 +328,15 @@ internal class Gles31GatherBackend private constructor() : Closeable {
         uBandY = GLES31.glGetUniformLocation(linked, "uBandY")
         uGridColumns = GLES31.glGetUniformLocation(linked, "uGridColumns")
         uGridRows = GLES31.glGetUniformLocation(linked, "uGridRows")
+        uPreviewWidth = GLES31.glGetUniformLocation(linked, "uPreviewWidth")
+        uPreviewHeight = GLES31.glGetUniformLocation(linked, "uPreviewHeight")
         uFrameWeight = GLES31.glGetUniformLocation(linked, "uFrameWeight")
         uIsReference = GLES31.glGetUniformLocation(linked, "uIsReference")
         check(
             listOf(
                 uOutputWidth, uBandHeight, uScale, uSourceWidth, uSourceHeight,
-                uRegionY, uBandY, uGridColumns, uGridRows, uFrameWeight, uIsReference
+                uRegionY, uBandY, uGridColumns, uGridRows, uPreviewWidth, uPreviewHeight,
+                uFrameWeight, uIsReference
             ).all { it >= 0 }
         ) { "GPU gather shader is missing required uniforms." }
         return linked
@@ -394,6 +403,8 @@ internal class Gles31GatherBackend private constructor() : Closeable {
             uniform int uBandY;
             uniform int uGridColumns;
             uniform int uGridRows;
+            uniform int uPreviewWidth;
+            uniform int uPreviewHeight;
             uniform float uFrameWeight;
             uniform int uIsReference;
 
@@ -440,8 +451,10 @@ internal class Gles31GatherBackend private constructor() : Closeable {
 
             vec4 sampleMotion(vec2 referencePosition) {
                 vec2 gridPosition = vec2(
-                    referencePosition.x / max(1.0, float(uSourceWidth - 1)) * float(uGridColumns - 1),
-                    referencePosition.y / max(1.0, float(uSourceHeight - 1)) * float(uGridRows - 1)
+                    referencePosition.x * float(uPreviewWidth) / max(1.0, float(uSourceWidth)) *
+                        float(uGridColumns - 1) / max(1.0, float(uPreviewWidth - 1)),
+                    referencePosition.y * float(uPreviewHeight) / max(1.0, float(uSourceHeight)) *
+                        float(uGridRows - 1) / max(1.0, float(uPreviewHeight - 1))
                 );
                 gridPosition = clamp(
                     gridPosition,
