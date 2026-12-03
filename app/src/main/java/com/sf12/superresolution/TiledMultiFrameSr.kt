@@ -25,7 +25,17 @@ internal data class SrFrame(
     val width: Int, val height: Int, val thumbnail: Bitmap
 )
 internal data class SrShift(val dx: Float, val dy: Float, val score: Float, val accepted: Boolean, val rotationDegrees: Float = 0f, val scale: Float = 1f, val localConfidence: Float = 1f, val inliers: Int = 0)
-internal data class SrSummary(val width: Int, val height: Int, val accepted: Int, val total: Int, val reference: Int, val shifts: List<SrShift>, val backend: String)
+internal data class SrSummary(
+    val width: Int,
+    val height: Int,
+    val accepted: Int,
+    val total: Int,
+    val reference: Int,
+    val shifts: List<SrShift>,
+    val backend: String,
+    val subpixelPhasesCovered: Int,
+    val subpixelPhaseCount: Int
+)
 
 internal object TiledMultiFrameSr {
     private const val BAND_HEIGHT = 48
@@ -251,13 +261,47 @@ internal object TiledMultiFrameSr {
             } finally {
                 encoder.close()
             }
-            return SrSummary(ow, oh, accepted.size, frames.size, alignments.first().referenceIndex, alignments.map {
-                SrShift(it.dx, it.dy, it.score, it.accepted, it.rotationDegrees, it.scale, it.localConfidence, it.inliers)
-            }, backendName)
+            return SrSummary(
+                ow, oh, accepted.size, frames.size, alignments.first().referenceIndex,
+                alignments.map {
+                    SrShift(it.dx, it.dy, it.score, it.accepted, it.rotationDegrees, it.scale, it.localConfidence, it.inliers)
+                },
+                backendName,
+                measureSubpixelPhaseCoverage(alignments, accepted, scale),
+                scale * scale
+            )
         } finally {
             handles.asReversed().forEach { runCatching { it.close() } }
             runCatching { gpu?.close() }
         }
+    }
+
+    /**
+     * Counts distinct sub-pixel sample phases represented by reliable motion
+     * nodes. This is an acquisition diagnostic, not a promise of recovered detail.
+     */
+    private fun measureSubpixelPhaseCoverage(
+        alignments: List<ShiftSet>,
+        acceptedIndices: List<Int>,
+        scale: Int
+    ): Int {
+        val covered = BooleanArray(scale * scale)
+        for (frameIndex in acceptedIndices) {
+            val grid = alignments[frameIndex].motion.toGpuGrid()
+            var index = 0
+            while (index < grid.size) {
+                val confidence = grid[index + 2]
+                if (confidence >= 0.25f) {
+                    val dxFraction = grid[index] - floor(grid[index])
+                    val dyFraction = grid[index + 1] - floor(grid[index + 1])
+                    val phaseX = floor(dxFraction * scale).toInt().coerceIn(0, scale - 1)
+                    val phaseY = floor(dyFraction * scale).toInt().coerceIn(0, scale - 1)
+                    covered[phaseY * scale + phaseX] = true
+                }
+                index += 4
+            }
+        }
+        return covered.count { it }
     }
 
     private data class ShiftSet(
