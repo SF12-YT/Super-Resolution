@@ -516,7 +516,7 @@ internal class Gles31GatherBackend private constructor() : Closeable {
             layout(rgba8, binding = 0) readonly uniform highp image2D uFrame;
             layout(std430, binding = 0) buffer AccumulationBuffer { vec4 accumulation[]; };
             layout(std430, binding = 1) readonly buffer MotionBuffer { vec4 motionGrid[]; };
-            layout(std430, binding = 2) readonly buffer ReferenceStatsBuffer { vec4 referenceStats[]; };
+            layout(std430, binding = 2) buffer ReferenceStatsBuffer { vec4 referenceStats[]; };
 
             uniform int uOutputWidth;
             uniform int uBandHeight;
