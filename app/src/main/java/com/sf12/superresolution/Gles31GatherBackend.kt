@@ -274,7 +274,7 @@ internal class Gles31GatherBackend private constructor() : Closeable {
             val y = index / width
             val red = (x * 29 + y * 7) and 255
             val green = (y * 31 + x * 3) and 255
-            val blue = if ((x + y) and 1 == 0) 240 else 20
+            val blue = if ((x + y) % 2 == 0) 240 else 20
             (255 shl 24) or (red shl 16) or (green shl 8) or blue
         }
         val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
@@ -488,9 +488,10 @@ internal class Gles31GatherBackend private constructor() : Closeable {
             lastInitialisationError = null
             var backend: Gles31GatherBackend? = null
             return try {
-                backend = Gles31GatherBackend()
-                backend.validateComputePath()
-                backend
+                val candidate = Gles31GatherBackend()
+                backend = candidate
+                candidate.validateComputePath()
+                candidate
             } catch (error: Throwable) {
                 runCatching { backend?.close() }
                 lastInitialisationError = error.message ?: error.javaClass.simpleName
