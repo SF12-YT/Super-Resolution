@@ -12,6 +12,7 @@ import android.opengl.GLUtils
 import java.io.Closeable
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import kotlin.math.abs
 import kotlin.math.ceil
 
 /**
@@ -257,6 +258,61 @@ internal class Gles31GatherBackend private constructor() : Closeable {
         return result
     }
 
+    /**
+     * Executes a small deterministic CPU/GPU comparison on the actual driver.
+     * This validates shader execution, image upload orientation, SSBO layout,
+     * pixel-centre mapping and gather accumulation before enabling GPU output.
+     */
+    private fun validateComputePath() {
+        val width = 8
+        val height = 8
+        val scale = 2
+        val outputWidth = width * scale
+        val outputHeight = height * scale
+        val pixels = IntArray(width * height) { index ->
+            val x = index % width
+            val y = index / width
+            val red = (x * 29 + y * 7) and 255
+            val green = (y * 31 + x * 3) and 255
+            val blue = if ((x + y) and 1 == 0) 240 else 20
+            (255 shl 24) or (red shl 16) or (green shl 8) or blue
+        }
+        val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+        try {
+            bitmap.setPixels(pixels, 0, width, 0, 0, width, height)
+            val motion = SrMotionField.identity(width, height, width, height)
+            val referenceStats = AdaptiveGatherReconstruction.buildReferenceStats(
+                pixels, width, height, 0, 0, outputHeight, outputWidth, scale
+            )
+            val cpuAccumulation = FloatArray(outputWidth * outputHeight * 4)
+            AdaptiveGatherReconstruction.accumulateFrame(
+                pixels, width, height, 0, 0, outputWidth, outputHeight, scale,
+                0f, 0f, 1f, false, referenceStats, cpuAccumulation, motion
+            )
+
+            beginBand(outputWidth, outputHeight)
+            prepareReferenceStats(bitmap, 0, 0, scale, width, height)
+            accumulateFrame(
+                bitmap, 0, 0, scale, width, height, 1f, false,
+                motion.toGpuGrid(), motion.gpuGridColumns, motion.gpuGridRows,
+                motion.gpuPreviewWidth, motion.gpuPreviewHeight
+            )
+            val gpuAccumulation = readAccumulation()
+            check(gpuAccumulation.size == cpuAccumulation.size) {
+                "GPU self-test returned an unexpected accumulation-buffer size."
+            }
+            var maximumError = 0f
+            for (index in cpuAccumulation.indices) {
+                maximumError = maxOf(maximumError, abs(cpuAccumulation[index] - gpuAccumulation[index]))
+            }
+            check(maximumError <= 0.015f) {
+                "GPU gather self-test differed from CPU by $maximumError (limit 0.015)."
+            }
+        } finally {
+            bitmap.recycle()
+        }
+    }
+
     override fun close() {
         if (display != EGL14.EGL_NO_DISPLAY) {
             if (context != EGL14.EGL_NO_CONTEXT) runCatching { makeCurrent() }
@@ -430,9 +486,13 @@ internal class Gles31GatherBackend private constructor() : Closeable {
 
         fun createOrNull(): Gles31GatherBackend? {
             lastInitialisationError = null
+            var backend: Gles31GatherBackend? = null
             return try {
-                Gles31GatherBackend()
+                backend = Gles31GatherBackend()
+                backend.validateComputePath()
+                backend
             } catch (error: Throwable) {
+                runCatching { backend?.close() }
                 lastInitialisationError = error.message ?: error.javaClass.simpleName
                 null
             }
