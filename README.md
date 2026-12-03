@@ -4,48 +4,72 @@ Standalone Android project for classical multi-frame photographic super-resoluti
 
 ## Current implementation
 
-- Imports 2–50 photographs from a short burst and applies EXIF orientation.
-- Selects a sharp reference frame from small luminance previews.
+- Imports 2–50 photographs from a short burst and applies supported EXIF orientation.
+- Selects a sharp reference frame from luminance previews.
 - Estimates a global translation/rotation/uniform-scale similarity transform with ORB feature matches and RANSAC.
-- Refines the global transform from coarse to fine with OpenCV ECC; the ECC affine estimate is projected back to a similarity transform to avoid unconstrained shear.
-- Warps each source preview into reference coordinates, then estimates dense residual motion with DIS optical flow.
-- Checks local flow with forward/backward consistency and photometric residuals; low-confidence regions receive less fusion weight.
-- Composes the global transform and local residual field into one reference-to-source motion mapping used by both gather and scatter paths.
-- Reconstructs output in bounded-memory 48-row horizontal bands.
-- Applies two robust residual back-projection passes with Huber weighting and a light edge-aware correction prior.
-- Keeps the legacy OpenGL ES 3.1 weighted-splat backend isolated; alignment and reconstruction currently run on the CPU.
-- Streams the resulting PNG instead of keeping the entire high-resolution output bitmap in memory.
+- Refines the global transform coarse-to-fine with OpenCV ECC; the affine estimate is projected back to a similarity transform.
+- Uses previews up to 512 pixels on the longest dimension, DIS medium-quality optical flow, and a denser 4-preview-pixel residual grid.
+- Samples the dense forward/backward flow bilinearly at motion-grid nodes instead of rounding motion to integer preview pixels.
+- Checks local flow using forward/backward consistency and photometric residuals.
+- Composes global and local motion into a reference-to-source field used by reconstruction and GPU sampling.
+- Uses a consistent pixel-centre coordinate transform for gather, scatter, back-projection and CPU fallback sampling.
+- Reconstructs output in bounded-memory 48-row horizontal bands and streams PNG output.
+- Provides reference-only, global-only, full adaptive-gather and full scatter diagnostic paths.
+- Reports accepted-frame statistics and the number of distinct sub-pixel sampling phases observed in reliable motion-field nodes.
 
-## Registration diagnostics
+## GPU reconstruction
 
-The final status reports the accepted frame count, average estimated rotation, average scale and mean local-flow confidence. The progress line identifies the ORB/RANSAC, ECC and DIS stages. A frame is rejected when its global estimate is implausible, its ECC score and feature inliers are both weak, or its local confidence is too low.
+The adaptive-gather path attempts to initialise an off-screen OpenGL ES 3.1 compute backend. The compute shader is output-centric: each invocation owns one high-resolution output pixel and accumulates a motion-compensated, confidence-weighted 3×3 source neighbourhood. It consumes the same composed displacement/confidence grid and reference statistics as the CPU gather implementation, so it does not fall back to the old translation-only GPU shader.
+
+The following work deliberately remains on the CPU:
+
+- ORB/RANSAC, ECC and DIS registration.
+- Source-image decoding and reference-statistics calculation.
+- Robust residual back-projection.
+- Streaming PNG encoding.
+
+If EGL/ES 3.1 initialisation fails or the device's shader-storage limits cannot accommodate an output band, the app uses CPU gather. Runtime GPU errors abort the current output rather than silently switching midway through a partially written PNG. The selected backend or initialisation fallback reason is included in the final status.
+
+The app uses 48-row output bands. For common 12-megapixel input at 3×, the GPU accumulation and reference-statistics buffers are each approximately 9.3 MB per full band. The application does not allocate the entire enlarged image as a GPU bitmap.
+
+**Important validation boundary:** GitHub Actions verifies that the Android code compiles and packages. The GLES shader is compiled and linked only when the backend is initialised on a physical device. Numerical equivalence, GPU stability, thermal behaviour and speed still require on-device testing. The presence of OpenGL ES 3.1 in the driver is not by itself proof that this particular shader path is correct or faster.
+
+## Diagnostic paths
+
+- **Reference-only:** bilinear upscale of the sharpest frame; bypasses frame registration, burst fusion and back-projection.
+- **Global-only:** ORB/RANSAC + ECC alignment without DIS; uses the same adaptive-gather and back-projection stages as the full gather path.
+- **Full adaptive gather:** global alignment, DIS local motion, confidence-weighted gather and robust back-projection.
+- **Full scatter:** full global/local alignment with the corrected pixel-centre scatter mapping.
+
+Keep the same input burst and scale when comparing outputs. The reported sub-pixel phase coverage is an acquisition diagnostic: it counts distinct phase bins represented by reliable motion-grid nodes. It does not guarantee that every output region has sufficient coverage or that new detail was recovered.
 
 ## Important limitations
 
-The reconstruction path is experimental and CPU-based:
+- Registration works on downscaled luminance previews, not full-resolution RAW sensor data.
+- The global model is a 4-DOF similarity transform, not a projective camera model.
+- DIS residual flow remains preview-resolution. It cannot fully correct large parallax, depth changes, rolling shutter, occlusion or independently moving objects.
+- Forward/backward and photometric checks reduce unreliable contributions but cannot guarantee correct matches in repetitive, blurred or textureless regions.
+- The current image-formation model is an RGB/JPEG approximation, not a calibrated sensor/optical point-spread-function model.
+- Exposure and white-balance changes between frames are not yet explicitly normalised.
+- Back-projection uses a bilinear camera approximation and remains CPU-side.
+- Coverage gaps fall back to reference-frame samples. A large output pixel count is not evidence of recovered optical detail.
+- The GPU path has not yet been validated on the Galaxy S10e test device.
 
-- OpenCV registration operates on downscaled luminance previews; source pixels are warped through the resulting motion field during tiled reconstruction.
-- The global transform is a 4-DOF similarity model (translation, rotation and uniform scale), not a full projective camera model.
-- DIS is a preview-resolution residual flow field. It cannot fully correct large parallax, depth changes, rolling shutter, occlusion or independently moving objects.
-- Forward/backward and photometric checks reduce unreliable contributions but do not guarantee correct correspondence in repetitive or textureless regions.
-- Back-projection currently uses a bilinear camera approximation; a calibrated optical PSF, exposure model and full MAP/L1-Huber objective remain future work.
-- Coverage gaps fall back to reference-frame pixels. A high output pixel count is not evidence of recovered optical detail.
-- GPU compute remains disabled pending resolution and physical-device validation of the earlier OpenGL error.
-
-## Build
+## Build and test
 
 Requires JDK 17, Android SDK platform 35 and Gradle 8.9.
 
 ```bash
-gradle --no-daemon :app:assembleDebug
+gradle --no-daemon :app:testDebugUnitTest :app:assembleDebug
 ```
 
-Debug APK: `app/build/outputs/apk/debug/app-debug.apk` (currently packaged for `arm64-v8a`, targeting the Galaxy S10e test device).
+Debug APK: `app/build/outputs/apk/debug/app-debug.apk` (ARM64 only; target device family: Galaxy S10e).
 
 ## Next engineering milestones
 
-1. Add visual registration diagnostics: reference/source overlay, motion vectors, residual heatmap and invalid-region masks.
-2. Benchmark alignment quality and runtime on representative static scenes and handheld bursts.
-3. Add exposure/white-balance compensation and a more calibrated image-formation model.
-4. Investigate dense-flow refinement quality and memory/runtime trade-offs on mid-range Android hardware.
-5. Validate GPU/CPU numerical equivalence before reactivating the GLES backend.
+1. Validate CPU/GPU gather output on the same synthetic and real bursts, including a pixel-difference tolerance test.
+2. Add visual registration diagnostics: reference/source overlay, motion vectors, residual heatmap and invalid-region masks.
+3. Benchmark alignment quality, memory, runtime and thermal behaviour on the target phone.
+4. Improve exposure/white-balance compensation and frame rejection.
+5. Add a RAW/DNG-aware reconstruction path with sensor noise and CFA modelling.
+6. Investigate a calibrated optical PSF and a more complete robust reconstruction objective.
