@@ -64,12 +64,19 @@ internal object AlignmentPreview {
                 for (gx in 0 until columns) {
                     val offset = (gy * columns + gx) * 4
                     if (grid[offset + 2] < minimumConfidence) continue
-                    val tileX = (gx * tileColumns / columns).coerceIn(0, tileColumns - 1)
                     val dxFraction = grid[offset] - floor(grid[offset])
                     val dyFraction = grid[offset + 1] - floor(grid[offset + 1])
                     val phaseX = floor(dxFraction * scale).toInt().coerceIn(0, scale - 1)
                     val phaseY = floor(dyFraction * scale).toInt().coerceIn(0, scale - 1)
-                    phasesPerTile[tileY * tileColumns + tileX][phaseY * scale + phaseX] = true
+                    if (columns == 1 && rows == 1) {
+                        // The identity reference represents the whole image, not only the first tile.
+                        for (tile in phasesPerTile.indices) {
+                            phasesPerTile[tile][phaseY * scale + phaseX] = true
+                        }
+                    } else {
+                        val tileX = (gx * tileColumns / columns).coerceIn(0, tileColumns - 1)
+                        phasesPerTile[tileY * tileColumns + tileX][phaseY * scale + phaseX] = true
+                    }
                 }
             }
         }
