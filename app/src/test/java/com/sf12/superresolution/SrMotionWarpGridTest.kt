@@ -68,15 +68,19 @@ class SrMotionWarpGridTest {
                 assertEquals(expectedX, sourceX, 1e-12)
                 assertEquals(expectedY, sourceY, 1e-12)
 
-                // Nearest-integer indexing is intentional: a mathematical
-                // integer can be represented one ULP below its exact value.
-                val sourceIndexX = sourceX.roundToInt()
-                val sourceIndexY = sourceY.roundToInt()
-                assertEquals(sourceIndexX.toDouble(), sourceX, 1e-12)
-                assertEquals(sourceIndexY.toDouble(), sourceY, 1e-12)
+                // Derive the impulse location from the known integer motion,
+                // not by truncating or rounding the implementation's coordinate.
+                val expectedIndexX = targetX + dx.toInt() * scale
+                val expectedIndexY = targetY + dy.toInt() * scale
+                assertEquals(expectedIndexX.toDouble(), sourceX, 1e-12)
+                assertEquals(expectedIndexY.toDouble(), sourceY, 1e-12)
+
+                // Nearest-integer conversion is retained only as a diagnostic comparison.
+                assertEquals(expectedIndexX, sourceX.roundToInt())
+                assertEquals(expectedIndexY, sourceY.roundToInt())
 
                 val source = DoubleArray(grid.sourceWidth * grid.sourceHeight)
-                source[sourceIndexY * grid.sourceWidth + sourceIndexX] = 1.0
+                source[expectedIndexY * grid.sourceWidth + expectedIndexX] = 1.0
                 val output = grid.asBilinearWarp().apply(source)
                 val targetIndex = targetY * grid.outputWidth + targetX
                 assertEquals(1.0, output[targetIndex], 0.0)
