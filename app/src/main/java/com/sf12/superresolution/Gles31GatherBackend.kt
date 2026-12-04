@@ -233,15 +233,44 @@ internal class Gles31GatherBackend private constructor() : Closeable {
         require(bitmap.width <= maxTextureSize && bitmap.height <= maxTextureSize) {
             "Source region exceeds this GPU's maximum texture dimensions."
         }
-        GLES31.glBindTexture(GLES31.GL_TEXTURE_2D, frameTexture)
-        if (bitmap.width == frameTextureWidth && bitmap.height == frameTextureHeight) {
-            GLUtils.texSubImage2D(GLES31.GL_TEXTURE_2D, 0, 0, 0, bitmap)
-        } else {
-            GLUtils.texImage2D(GLES31.GL_TEXTURE_2D, 0, bitmap, 0)
+
+        if (bitmap.width != frameTextureWidth || bitmap.height != frameTextureHeight) {
+            // Immutable texture storage cannot be resized or redefined. Recreate
+            // the texture object whenever the incoming source dimensions change.
+            if (frameTextureWidth != 0 || frameTextureHeight != 0) {
+                GLES31.glDeleteTextures(1, intArrayOf(frameTexture), 0)
+                val textureIds = IntArray(1)
+                GLES31.glGenTextures(1, textureIds, 0)
+                check(textureIds[0] != 0) { "Could not recreate the GPU source texture." }
+                frameTexture = textureIds[0]
+            }
+
+            GLES31.glBindTexture(GLES31.GL_TEXTURE_2D, frameTexture)
+            GLES31.glTexParameteri(
+                GLES31.GL_TEXTURE_2D, GLES31.GL_TEXTURE_MIN_FILTER, GLES31.GL_NEAREST
+            )
+            GLES31.glTexParameteri(
+                GLES31.GL_TEXTURE_2D, GLES31.GL_TEXTURE_MAG_FILTER, GLES31.GL_NEAREST
+            )
+            GLES31.glTexParameteri(
+                GLES31.GL_TEXTURE_2D, GLES31.GL_TEXTURE_WRAP_S, GLES31.GL_CLAMP_TO_EDGE
+            )
+            GLES31.glTexParameteri(
+                GLES31.GL_TEXTURE_2D, GLES31.GL_TEXTURE_WRAP_T, GLES31.GL_CLAMP_TO_EDGE
+            )
+            GLES30.glTexStorage2D(
+                GLES31.GL_TEXTURE_2D, 1, GLES31.GL_RGBA8, bitmap.width, bitmap.height
+            )
+            checkGl("GPU source immutable texture storage allocation")
             frameTextureWidth = bitmap.width
             frameTextureHeight = bitmap.height
+        } else {
+            GLES31.glBindTexture(GLES31.GL_TEXTURE_2D, frameTexture)
         }
-        checkGl("GPU source texture upload")
+
+        GLUtils.texSubImage2D(GLES31.GL_TEXTURE_2D, 0, 0, 0, bitmap)
+        checkGl("GPU source texture sub-image upload")
+
         logPreBindTextureState()
         GLES31.glBindImageTexture(
             0, frameTexture, 0, false, 0, GLES31.GL_READ_ONLY, GLES31.GL_RGBA8
@@ -250,24 +279,10 @@ internal class Gles31GatherBackend private constructor() : Closeable {
     }
 
     /**
-     * Records the texture's storage state and any GL error already pending
-     * immediately before the image-unit bind. This baseline is intentionally
-     * captured while the current upload path still uses mutable texImage2D.
+     * Records immutable storage state and image-unit capabilities immediately
+     * before binding the source texture as a compute image.
      */
     private fun logPreBindTextureState() {
-        val priorErrors = ArrayList<Int>(2)
-        repeat(16) {
-            val error = GLES31.glGetError()
-            if (error == GLES31.GL_NO_ERROR) return@repeat
-            priorErrors += error
-        }
-        GpuDiagnosticLog.i(
-            TAG,
-            "GPU_PRE_BIND_EXISTING_GL_ERRORS=" +
-                if (priorErrors.isEmpty()) "none" else
-                    priorErrors.joinToString { "0x${Integer.toHexString(it)}" }
-        )
-
         val immutableFormat = IntArray(1)
         GLES31.glGetTexParameteriv(
             GLES31.GL_TEXTURE_2D, GL_TEXTURE_IMMUTABLE_FORMAT, immutableFormat, 0
