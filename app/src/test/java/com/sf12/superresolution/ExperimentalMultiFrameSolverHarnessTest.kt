@@ -1,5 +1,6 @@
 package com.sf12.superresolution
 
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -33,13 +34,18 @@ class ExperimentalMultiFrameSolverHarnessTest {
     }
 
     @Test
-    fun `identity PSF predictions are finite and have LR frame dimensions`() {
-        val harness = makeHarness()
+    fun `identity PSF predictions equal explicit warp then area downsample`() {
+        val fields = listOf(field(0f, 0f), field(0.25f, -0.125f), field(-0.2f, 0.15f))
+        val observations = listOf(DoubleArray(16), DoubleArray(16), DoubleArray(16))
+        val harness = ExperimentalMultiFrameSolverHarness(fields, observations, 2)
         val latent = DoubleArray(harness.latentHeight * harness.latentWidth) { (it - 20.0) / 31.0 }
-        for (frame in 0 until harness.frameCount) {
-            val predicted = harness.predict(frame, latent)
-            assertEquals(harness.observationHeight * harness.observationWidth, predicted.size)
-            assertTrue(predicted.all { it.isFinite() })
+        val downsample = AreaDownsample2D(harness.latentHeight, harness.latentWidth, 2)
+        for (frame in fields.indices) {
+            val warp = SrMotionWarpGrid.fromMotionField(fields[frame], 2).asBilinearWarp()
+            val expected = downsample.apply(warp.apply(latent))
+            assertArrayEquals(expected, harness.predict(frame, latent), 0.0)
+            assertEquals(harness.observationHeight * harness.observationWidth, expected.size)
+            assertTrue(expected.all { it.isFinite() })
         }
     }
 
