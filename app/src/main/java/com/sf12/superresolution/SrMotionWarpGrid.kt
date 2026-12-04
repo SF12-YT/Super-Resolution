@@ -35,21 +35,21 @@ internal class SrMotionWarpGrid private constructor(
             val count = Math.multiplyExact(outputWidth, outputHeight)
             val sourceX = DoubleArray(count)
             val sourceY = DoubleArray(count)
-            val motion = FloatArray(3)
+            val motion = DoubleArray(3)
 
             for (y in 0 until outputHeight) {
                 val referenceY = (y + 0.5) / scale.toDouble() - 0.5
                 for (x in 0 until outputWidth) {
                     val referenceX = (x + 0.5) / scale.toDouble() - 0.5
-                    field.sampleInto(referenceX.toFloat(), referenceY.toFloat(), motion)
+                    field.sampleIntoDouble(referenceX, referenceY, motion)
 
                     // SrMotionField stores reference-to-source displacement.
-                    // A backward warp therefore samples source at reference + d.
-                    val sourceLrX = referenceX + motion[0].toDouble()
-                    val sourceLrY = referenceY + motion[1].toDouble()
+                    // Under pixel-centre scaling, ((r + d + 0.5) * s - 0.5)
+                    // simplifies exactly to h + s*d. Evaluate that equivalent
+                    // form directly to avoid cancellation near integer source pixels.
                     val index = y * outputWidth + x
-                    sourceX[index] = (sourceLrX + 0.5) * scale.toDouble() - 0.5
-                    sourceY[index] = (sourceLrY + 0.5) * scale.toDouble() - 0.5
+                    sourceX[index] = x.toDouble() + scale.toDouble() * motion[0]
+                    sourceY[index] = y.toDouble() + scale.toDouble() * motion[1]
                 }
             }
             return SrMotionWarpGrid(

@@ -100,6 +100,43 @@ internal class SrMotionField(
         destination[2] = localSample(confidence, previewX, previewY).coerceIn(0f, 1f)
     }
 
+    /**
+     * Double-precision counterpart used by the reconstruction geometry path.
+     *
+     * Motion nodes remain stored as Float (the registration estimator's native
+     * precision), but interpolation, affine composition and displacement-unit
+     * conversion are evaluated in Double. The affine displacement is expanded
+     * directly, avoiding Float mapped-coordinate minus reference-coordinate
+     * cancellation.
+     */
+    fun sampleIntoDouble(referenceX: Double, referenceY: Double, destination: DoubleArray) {
+        require(destination.size >= 3)
+        val previewX = referenceX * previewWidth.toDouble() / max(1.0, sourceWidth.toDouble())
+        val previewY = referenceY * previewHeight.toDouble() / max(1.0, sourceHeight.toDouble())
+        val localX = localSampleDouble(residualX, previewX, previewY)
+        val localY = localSampleDouble(residualY, previewX, previewY)
+
+        val a00 = m00.toDouble()
+        val a01 = m01.toDouble()
+        val a02 = m02.toDouble()
+        val a10 = m10.toDouble()
+        val a11 = m11.toDouble()
+        val a12 = m12.toDouble()
+
+        // (M * (p + local) + t) - p, expanded in Double to avoid
+        // subtracting two nearly equal Float coordinates.
+        val displacementPreviewX =
+            (a00 - 1.0) * previewX + a01 * previewY + a02 +
+                a00 * localX + a01 * localY
+        val displacementPreviewY =
+            a10 * previewX + (a11 - 1.0) * previewY + a12 +
+                a10 * localX + a11 * localY
+
+        destination[0] = displacementPreviewX * sourceWidth.toDouble() / previewWidth.toDouble()
+        destination[1] = displacementPreviewY * sourceHeight.toDouble() / previewHeight.toDouble()
+        destination[2] = localSampleDouble(confidence, previewX, previewY).coerceIn(0.0, 1.0)
+    }
+
     fun sample(referenceX: Float, referenceY: Float): SrMotionSample {
         val values = FloatArray(3)
         sampleInto(referenceX, referenceY, values)
@@ -134,6 +171,26 @@ internal class SrMotionField(
     internal val gpuGridRows: Int get() = rows
     internal val gpuPreviewWidth: Int get() = previewWidth
     internal val gpuPreviewHeight: Int get() = previewHeight
+
+    private fun localSampleDouble(values: FloatArray, previewX: Double, previewY: Double): Double {
+        val gridX = if (columns > 1) {
+            ((previewX - originX.toDouble()) / spacingX.toDouble()).coerceIn(0.0, (columns - 1).toDouble())
+        } else 0.0
+        val gridY = if (rows > 1) {
+            ((previewY - originY.toDouble()) / spacingY.toDouble()).coerceIn(0.0, (rows - 1).toDouble())
+        } else 0.0
+        val x0 = floor(gridX).toInt()
+        val y0 = floor(gridY).toInt()
+        val x1 = min(x0 + 1, columns - 1)
+        val y1 = min(y0 + 1, rows - 1)
+        val fx = gridX - x0.toDouble()
+        val fy = gridY - y0.toDouble()
+        val top = values[y0 * columns + x0].toDouble() * (1.0 - fx) +
+            values[y0 * columns + x1].toDouble() * fx
+        val bottom = values[y1 * columns + x0].toDouble() * (1.0 - fx) +
+            values[y1 * columns + x1].toDouble() * fx
+        return top * (1.0 - fy) + bottom * fy
+    }
 
     private fun localSample(values: FloatArray, previewX: Float, previewY: Float): Float {
         val gridX = if (columns > 1) {
