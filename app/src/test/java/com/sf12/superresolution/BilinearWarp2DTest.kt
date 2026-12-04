@@ -1,8 +1,6 @@
 package com.sf12.superresolution
 
 import org.junit.Assert.assertArrayEquals
-import org.junit.Assert.assertEquals
-import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import kotlin.math.abs
@@ -32,11 +30,7 @@ class BilinearWarp2DTest {
         // [9/16, 3/16, 0, 0]
         // [0, 0, 0, 9/16]
         // [0, 0, 0, 0]
-        assertArrayEquals(
-            doubleArrayOf(2.5, 0.9375, 2.25, 0.0),
-            op.apply(input),
-            1e-14
-        )
+        assertArrayEquals(doubleArrayOf(2.5, 0.9375, 2.25, 0.0), op.apply(input), 1e-14)
 
         // W^T * [2, 4, 8, 16]
         assertArrayEquals(
@@ -66,12 +60,16 @@ class BilinearWarp2DTest {
         val y = doubleArrayOf(0.25)
         val x = doubleArrayOf(0.75)
         val op = BilinearWarp2D(2, 2, 1, 1, y, x)
-        val before = op.apply(doubleArrayOf(1.0, 2.0, 3.0, 4.0))
+        val source = doubleArrayOf(1.0, 2.0, 3.0, 4.0)
+        val before = op.apply(source)
         y[0] = 100.0
         x[0] = 100.0
-        assertArrayEquals(before, op.apply(doubleArrayOf(1.0, 2.0, 3.0, 4.0)), 0.0)
-        assertArrayEquals(doubleArrayOf(1.0, 2.0, 3.0, 4.0).map { it * 0.1875 }.toDoubleArray(),
-            op.adjoint(doubleArrayOf(1.0)), 1e-14)
+        assertArrayEquals(before, op.apply(source), 0.0)
+        assertArrayEquals(
+            doubleArrayOf(0.1875, 0.5625, 0.0625, 0.1875),
+            op.adjoint(doubleArrayOf(1.0)),
+            1e-14
+        )
     }
 
     @Test
