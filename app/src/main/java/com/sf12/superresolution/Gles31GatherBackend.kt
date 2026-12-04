@@ -554,7 +554,7 @@ internal class Gles31GatherBackend private constructor() : Closeable {
                 GpuDiagnosticLog.e(TAG, "GPU_INIT_OR_SELF_TEST_FAILURE", error)
                 runCatching { backend?.close() }
                 lastInitialisationError = error.message ?: error.javaClass.simpleName
-                GpuDiagnosticLog.e(TAG, "GPU_INIT_FAILURE_MESSAGE=$lastInitialisationError")
+                GpuDiagnosticLog.i(TAG, "GPU_INIT_FAILURE_MESSAGE=$lastInitialisationError")
                 null
             }
         }
