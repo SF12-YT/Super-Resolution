@@ -78,13 +78,19 @@ internal class ExperimentalMultiFrameSolverHarness(
 
     fun predict(frameIndex: Int, latent: DoubleArray): DoubleArray {
         require(frameIndex in operators.indices) { "Frame index out of range." }
-        require(latent.size == latentHeight * latentWidth)
+        require(latent.size == latentHeight * latentWidth) {
+            "Latent input size does not match the high-resolution grid."
+        }
+        require(latent.all { it.isFinite() }) { "Latent input must be finite." }
         return operators[frameIndex].apply(latent)
     }
 
     fun applyFrameAdjoint(frameIndex: Int, values: DoubleArray): DoubleArray {
         require(frameIndex in operators.indices) { "Frame index out of range." }
-        require(values.size == observationHeight * observationWidth)
+        require(values.size == observationHeight * observationWidth) {
+            "Observation input size does not match the low-resolution grid."
+        }
+        require(values.all { it.isFinite() }) { "Adjoint input must be finite." }
         return operators[frameIndex].adjoint(values)
     }
 }
