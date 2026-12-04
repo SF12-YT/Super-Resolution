@@ -92,19 +92,19 @@ class SrMotionWarpGridTest {
 
     @Test
     fun `boundary taps zero fill without renormalisation and expose support`() {
-        val grid = SrMotionWarpGrid.fromMotionField(constantField(0.125f, 0f, 2, 2), 2)
+        val grid = SrMotionWarpGrid.fromMotionField(constantField(-0.125f, 0f, 2, 2), 2)
         val warp = grid.asBilinearWarp()
         val index = 2 * grid.outputWidth
-        assertEquals(-0.5, grid.sourceX[index], 1e-12)
+        assertEquals(-0.25, grid.sourceX[index], 1e-12)
         assertEquals(2.0, grid.sourceY[index], 1e-12)
 
         val coverage = warp.supportCoverage()
         val mask = warp.supportMask()
-        assertEquals(0.5, coverage[index], 1e-12)
+        assertEquals(0.75, coverage[index], 1e-12)
         assertTrue(mask[index])
 
         val ones = DoubleArray(grid.sourceWidth * grid.sourceHeight) { 1.0 }
-        assertEquals(0.5, warp.apply(ones)[index], 1e-12)
+        assertEquals(0.75, warp.apply(ones)[index], 1e-12)
     }
 
     @Test
