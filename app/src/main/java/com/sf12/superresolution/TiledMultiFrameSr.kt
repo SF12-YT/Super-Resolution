@@ -79,20 +79,18 @@ internal object TiledMultiFrameSr {
         var gpu: Gles31GatherBackend? = if (useGather && !referenceOnly) {
             Gles31GatherBackend.createOrNull()
         } else null
-        if (useGather && !referenceOnly) {
-            Log.i(
-                GPU_DIAGNOSTIC_TAG,
-                if (gpu != null) "GPU_BACKEND_ACTIVE=GLES31_GATHER"
-                else "GPU_BACKEND_UNAVAILABLE reason=${Gles31GatherBackend.lastInitialisationError ?: "GPU context unavailable"}"
-            )
-        }
         if (useGather && !referenceOnly && gpu == null) {
             gpuFallbackReason = Gles31GatherBackend.lastInitialisationError ?: "GPU context unavailable"
+            Log.i(GPU_DIAGNOSTIC_TAG, "GPU_BACKEND_UNAVAILABLE reason=$gpuFallbackReason")
         }
         if (gpu != null && !gpu.canHandleBand(ow, min(BAND_HEIGHT, oh))) {
             gpu.close()
             gpu = null
             gpuFallbackReason = "output band exceeds GPU storage limits"
+            Log.i(GPU_DIAGNOSTIC_TAG, "GPU_BACKEND_UNAVAILABLE reason=$gpuFallbackReason")
+        }
+        if (gpu != null) {
+            Log.i(GPU_DIAGNOSTIC_TAG, "GPU_BACKEND_ACTIVE=GLES31_GATHER")
         }
         val backendName = when {
             gpu != null && mode == ReconstructionMode.GLOBAL_ONLY ->
