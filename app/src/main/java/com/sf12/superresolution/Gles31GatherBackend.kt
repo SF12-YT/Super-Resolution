@@ -9,6 +9,7 @@ import android.opengl.EGLSurface
 import android.opengl.GLES30
 import android.opengl.GLES31
 import android.opengl.GLUtils
+import android.util.Log
 import java.io.Closeable
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -406,6 +407,42 @@ internal class Gles31GatherBackend private constructor() : Closeable {
             "Could not activate the GPU context."
         }
 
+        Log.i(TAG, "EGL_INITIALIZED version=${major[0]}.${minor[0]}")
+        Log.i(TAG, "EGL_VENDOR=${EGL14.eglQueryString(display, EGL14.EGL_VENDOR)}")
+        Log.i(TAG, "EGL_VERSION=${EGL14.eglQueryString(display, EGL14.EGL_VERSION)}")
+        Log.i(TAG, "EGL_CLIENT_APIS=${EGL14.eglQueryString(display, EGL14.EGL_CLIENT_APIS)}")
+        Log.i(TAG, "EGL_EXTENSIONS=${EGL14.eglQueryString(display, EGL14.EGL_EXTENSIONS)}")
+        val contextClientVersion = IntArray(1)
+        val contextVersionQueried = EGL14.eglQueryContext(
+            display, context, EGL14.EGL_CONTEXT_CLIENT_VERSION, contextClientVersion, 0
+        )
+        Log.i(
+            TAG,
+            "EGL_CONTEXT_CLIENT_VERSION queried=$contextVersionQueried value=${contextClientVersion[0]}"
+        )
+        val configAttributesToLog = listOf(
+            "EGL_CONFIG_ID" to EGL14.EGL_CONFIG_ID,
+            "EGL_SURFACE_TYPE" to EGL14.EGL_SURFACE_TYPE,
+            "EGL_RENDERABLE_TYPE" to EGL14.EGL_RENDERABLE_TYPE,
+            "EGL_RED_SIZE" to EGL14.EGL_RED_SIZE,
+            "EGL_GREEN_SIZE" to EGL14.EGL_GREEN_SIZE,
+            "EGL_BLUE_SIZE" to EGL14.EGL_BLUE_SIZE,
+            "EGL_ALPHA_SIZE" to EGL14.EGL_ALPHA_SIZE
+        )
+        for ((name, attribute) in configAttributesToLog) {
+            val value = IntArray(1)
+            val queried = EGL14.eglGetConfigAttrib(display, selected, attribute, value, 0)
+            Log.i(TAG, "$name queried=$queried value=${value[0]}")
+        }
+        Log.i(TAG, "GL_VENDOR=${GLES31.glGetString(GLES31.GL_VENDOR)}")
+        Log.i(TAG, "GL_RENDERER=${GLES31.glGetString(GLES31.GL_RENDERER)}")
+        Log.i(TAG, "GL_VERSION=${GLES31.glGetString(GLES31.GL_VERSION)}")
+        Log.i(
+            TAG,
+            "GL_SHADING_LANGUAGE_VERSION=${GLES31.glGetString(GLES31.GL_SHADING_LANGUAGE_VERSION)}"
+        )
+        Log.i(TAG, "GL_EXTENSIONS=${GLES31.glGetString(GLES31.GL_EXTENSIONS)}")
+
         val version = GLES31.glGetString(GLES31.GL_VERSION).orEmpty()
         val match = Regex("OpenGL ES ([0-9]+)\\.([0-9]+)").find(version)
         val majorVersion = match?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 0
@@ -501,17 +538,24 @@ internal class Gles31GatherBackend private constructor() : Closeable {
         var lastInitialisationError: String? = null
             private set
 
+        private const val TAG = "SR_GPU_DIAG"
+
         fun createOrNull(): Gles31GatherBackend? {
             lastInitialisationError = null
             var backend: Gles31GatherBackend? = null
             return try {
+                Log.i(TAG, "GPU_INIT_START backend=GLES31_GATHER")
                 val candidate = Gles31GatherBackend()
                 backend = candidate
+                Log.i(TAG, "GPU_SELF_TEST_START")
                 candidate.validateComputePath()
+                Log.i(TAG, "GPU_SELF_TEST_PASS")
                 candidate
             } catch (error: Throwable) {
+                Log.e(TAG, "GPU_INIT_OR_SELF_TEST_FAILURE", error)
                 runCatching { backend?.close() }
                 lastInitialisationError = error.message ?: error.javaClass.simpleName
+                Log.e(TAG, "GPU_INIT_FAILURE_MESSAGE=$lastInitialisationError")
                 null
             }
         }
