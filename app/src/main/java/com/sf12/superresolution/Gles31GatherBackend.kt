@@ -624,7 +624,7 @@ internal class Gles31GatherBackend private constructor() : Closeable {
             layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
             layout(rgba8, binding = 0) readonly uniform highp image2D uFrame;
-            layout(std430, binding = 0) buffer AccumulationBuffer { vec4 accumulation[]; };
+            layout(std430, binding = 0) buffer AccumulationBuffer { float accumulation[]; };
             layout(std430, binding = 1) readonly buffer MotionBuffer { vec4 motionGrid[]; };
             layout(std430, binding = 2) buffer ReferenceStatsBuffer { vec4 referenceStats[]; };
 
@@ -807,7 +807,13 @@ internal class Gles31GatherBackend private constructor() : Closeable {
                 }
 
                 float combinedWeight = uFrameWeight * robustness * clamp(motion.z, 0.0, 1.0);
-                vec4 pixelAccumulation = accumulation[outputIndex];
+                int accumulationPlane = uOutputWidth * uBandHeight;
+                vec4 pixelAccumulation = vec4(
+                    accumulation[outputIndex],
+                    accumulation[accumulationPlane + outputIndex],
+                    accumulation[2 * accumulationPlane + outputIndex],
+                    accumulation[3 * accumulationPlane + outputIndex]
+                );
 
                 for (int ky = 0; ky < 3; ++ky) {
                     int sampleY = center.y + ky - 1;
@@ -831,7 +837,10 @@ internal class Gles31GatherBackend private constructor() : Closeable {
                         pixelAccumulation.a += weight;
                     }
                 }
-                accumulation[outputIndex] = pixelAccumulation;
+                accumulation[outputIndex] = pixelAccumulation.r;
+                accumulation[accumulationPlane + outputIndex] = pixelAccumulation.g;
+                accumulation[2 * accumulationPlane + outputIndex] = pixelAccumulation.b;
+                accumulation[3 * accumulationPlane + outputIndex] = pixelAccumulation.a;
             }
         """.trimIndent()
     }
