@@ -81,16 +81,16 @@ internal object TiledMultiFrameSr {
         } else null
         if (useGather && !referenceOnly && gpu == null) {
             gpuFallbackReason = Gles31GatherBackend.lastInitialisationError ?: "GPU context unavailable"
-            Log.i(GPU_DIAGNOSTIC_TAG, "GPU_BACKEND_UNAVAILABLE reason=$gpuFallbackReason")
+            GpuDiagnosticLog.i(GPU_DIAGNOSTIC_TAG, "GPU_BACKEND_UNAVAILABLE reason=$gpuFallbackReason")
         }
         if (gpu != null && !gpu.canHandleBand(ow, min(BAND_HEIGHT, oh))) {
             gpu.close()
             gpu = null
             gpuFallbackReason = "output band exceeds GPU storage limits"
-            Log.i(GPU_DIAGNOSTIC_TAG, "GPU_BACKEND_UNAVAILABLE reason=$gpuFallbackReason")
+            GpuDiagnosticLog.i(GPU_DIAGNOSTIC_TAG, "GPU_BACKEND_UNAVAILABLE reason=$gpuFallbackReason")
         }
         if (gpu != null) {
-            Log.i(GPU_DIAGNOSTIC_TAG, "GPU_BACKEND_ACTIVE=GLES31_GATHER")
+            GpuDiagnosticLog.i(GPU_DIAGNOSTIC_TAG, "GPU_BACKEND_ACTIVE=GLES31_GATHER")
         }
         val backendName = when {
             gpu != null && mode == ReconstructionMode.GLOBAL_ONLY ->
@@ -158,7 +158,7 @@ internal object TiledMultiFrameSr {
                         try {
                             gpu.beginBand(ow, bandH)
                         } catch (error: Throwable) {
-                            Log.e(GPU_DIAGNOSTIC_TAG, "RUNTIME_BEGIN_BAND", error)
+                            GpuDiagnosticLog.e(GPU_DIAGNOSTIC_TAG, "RUNTIME_BEGIN_BAND", error)
                             throw error
                         }
                     } else if (useFloatFusion) {
@@ -210,7 +210,7 @@ internal object TiledMultiFrameSr {
                                     try {
                                         gpu.prepareReferenceStats(region, sy0, bandY, scale, w, h)
                                     } catch (error: Throwable) {
-                                        Log.e(GPU_DIAGNOSTIC_TAG, "RUNTIME_PREPARE_REFERENCE_STATS", error)
+                                        GpuDiagnosticLog.e(GPU_DIAGNOSTIC_TAG, "RUNTIME_PREPARE_REFERENCE_STATS", error)
                                         throw error
                                     }
                                 } else {
@@ -232,7 +232,7 @@ internal object TiledMultiFrameSr {
                                     shift.motion.gpuPreviewWidth, shift.motion.gpuPreviewHeight
                                 )
                             } catch (error: Throwable) {
-                                Log.e(GPU_DIAGNOSTIC_TAG, "RUNTIME_ACCUMULATE_FRAME", error)
+                                GpuDiagnosticLog.e(GPU_DIAGNOSTIC_TAG, "RUNTIME_ACCUMULATE_FRAME", error)
                                 throw error
                             }
                         } else if (useGather) {
@@ -267,7 +267,7 @@ internal object TiledMultiFrameSr {
                         try {
                             gpu.readAccumulation()
                         } catch (error: Throwable) {
-                            Log.e(GPU_DIAGNOSTIC_TAG, "RUNTIME_READ_ACCUMULATION", error)
+                            GpuDiagnosticLog.e(GPU_DIAGNOSTIC_TAG, "RUNTIME_READ_ACCUMULATION", error)
                             throw error
                         }
                     } else null
