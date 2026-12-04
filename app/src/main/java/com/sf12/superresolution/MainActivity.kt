@@ -30,6 +30,7 @@ import androidx.exifinterface.media.ExifInterface
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.File
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -132,11 +133,35 @@ class MainActivity : ComponentActivity() {
             }
         }
 
+        val logExporter = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("text/plain")) { destination ->
+            if (destination != null) scope.launch {
+                busy = true
+                status = "Exporting GPU diagnostic log…"
+                try {
+                    val contents = withContext(Dispatchers.IO) {
+                        val file = File(filesDir, "log.txt")
+                        if (file.exists()) file.readText() else "No GPU diagnostic log has been generated yet. Run a reconstruction first."
+                    }
+                    withContext(Dispatchers.IO) {
+                        val output = contentResolver.openOutputStream(destination, "w")
+                            ?: error("Could not open the selected log destination.")
+                        output.bufferedWriter(Charsets.UTF_8).use { it.write(contents) }
+                    }
+                    status = "Exported log.txt successfully."
+                } catch (e: Exception) {
+                    status = "Log export failed: " + (e.message ?: "unknown error")
+                } finally {
+                    busy = false
+                }
+            }
+        }
+
         val saver = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("image/png")) { destination ->
             if (destination != null && frames.size >= 2) scope.launch {
                 busy = true
                 status = "Starting tiled reconstruction…"
                 try {
+                    GpuDiagnosticLog.beginSession(applicationContext)
                     val selected = frames
                     val scale = factor
                     val selectedMode = reconstructionMode
@@ -182,6 +207,12 @@ class MainActivity : ComponentActivity() {
             Text("SUPER RESOLUTION LAB", style = MaterialTheme.typography.titleLarge)
             Text("Multi-frame reconstruction · tiled processing", style = MaterialTheme.typography.bodyMedium)
             Text("Import a short burst of the same static scene. The app keeps small previews in memory, decodes original-resolution regions as needed, and writes the enlarged PNG incrementally.")
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedButton(
+                    onClick = { logExporter.launch("log.txt") },
+                    enabled = !busy
+                ) { Text("Export log.txt") }
+            }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Button(onClick = { picker.launch(arrayOf("image/jpeg", "image/png", "image/webp")) }, enabled = !busy) {
                     Text("Import frames")
