@@ -242,10 +242,50 @@ internal class Gles31GatherBackend private constructor() : Closeable {
             frameTextureHeight = bitmap.height
         }
         checkGl("GPU source texture upload")
+        logPreBindTextureState()
         GLES31.glBindImageTexture(
             0, frameTexture, 0, false, 0, GLES31.GL_READ_ONLY, GLES31.GL_RGBA8
         )
         checkGl("GPU source image binding")
+    }
+
+    /**
+     * Records the texture's storage state and any GL error already pending
+     * immediately before the image-unit bind. This baseline is intentionally
+     * captured while the current upload path still uses mutable texImage2D.
+     */
+    private fun logPreBindTextureState() {
+        val priorErrors = ArrayList<Int>(2)
+        repeat(16) {
+            val error = GLES31.glGetError()
+            if (error == GLES31.GL_NO_ERROR) return@repeat
+            priorErrors += error
+        }
+        GpuDiagnosticLog.i(
+            TAG,
+            "GPU_PRE_BIND_EXISTING_GL_ERRORS=" +
+                if (priorErrors.isEmpty()) "none" else
+                    priorErrors.joinToString { "0x${Integer.toHexString(it)}" }
+        )
+
+        val immutableFormat = IntArray(1)
+        GLES31.glGetTexParameteriv(
+            GLES31.GL_TEXTURE_2D, GL_TEXTURE_IMMUTABLE_FORMAT, immutableFormat, 0
+        )
+        checkGl("GPU texture immutable-format query")
+        val maxImageUnits = IntArray(1)
+        val maxComputeImageUniforms = IntArray(1)
+        GLES31.glGetIntegerv(GL_MAX_IMAGE_UNITS, maxImageUnits, 0)
+        GLES31.glGetIntegerv(
+            GL_MAX_COMPUTE_IMAGE_UNIFORMS, maxComputeImageUniforms, 0
+        )
+        checkGl("GPU image-unit capability queries")
+        GpuDiagnosticLog.i(
+            TAG,
+            "GPU_PRE_BIND_TEXTURE_STATE immutableFormat=${immutableFormat[0]} " +
+                "maxImageUnits=${maxImageUnits[0]} " +
+                "maxComputeImageUniforms=${maxComputeImageUniforms[0]}"
+        )
     }
 
     fun readAccumulation(): FloatArray {
@@ -532,6 +572,9 @@ internal class Gles31GatherBackend private constructor() : Closeable {
         private const val EGL_OPENGL_ES3_BIT_KHR = 0x0040
         private const val EGL_CONTEXT_MINOR_VERSION_KHR = 0x30FB
         private const val GL_MAX_SHADER_STORAGE_BLOCK_SIZE = 0x90DE
+        private const val GL_TEXTURE_IMMUTABLE_FORMAT = 0x912F
+        private const val GL_MAX_IMAGE_UNITS = 0x8F38
+        private const val GL_MAX_COMPUTE_IMAGE_UNIFORMS = 0x91BD
 
         @Volatile
         var lastInitialisationError: String? = null
