@@ -208,6 +208,21 @@ class ExperimentalMultiFrameSolverHarnessTest {
     }
 
     @Test(expected = IllegalArgumentException::class)
+    fun `evaluate rejects a latent dimension mismatch`() {
+        makeHarness().evaluate(DoubleArray(63))
+    }
+
+    @Test(expected = IllegalArgumentException::class)
+    fun `predict rejects a latent dimension mismatch`() {
+        makeHarness().predict(0, DoubleArray(63))
+    }
+
+    @Test(expected = IllegalArgumentException::class)
+    fun `adjoint rejects an observation dimension mismatch`() {
+        makeHarness().applyFrameAdjoint(0, DoubleArray(15))
+    }
+
+    @Test(expected = IllegalArgumentException::class)
     fun `nonfinite observations are rejected at construction`() {
         val values = DoubleArray(16)
         values[2] = Double.NaN
