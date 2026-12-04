@@ -133,4 +133,94 @@ class ExperimentalMultiFrameConjugateGradientTest {
             throw AssertionError("nonfinite initial estimate accepted")
         } catch (_: IllegalArgumentException) { }
     }
+
+    @Test
+    fun `gradient agrees with normal operator plus zero-state gradient`() {
+        val fields = listOf(field(0f, 0f), field(0.25f, -0.125f), field(-0.2f, 0.15f))
+        val random = Random(7331)
+        val observations = List(fields.size) {
+            DoubleArray(16) { random.nextDouble(-0.5, 0.5) }
+        }
+        val harness = ExperimentalMultiFrameSolverHarness(fields, observations, 2)
+        val latent = DoubleArray(64) { random.nextDouble(-1.0, 1.0) }
+        val atZero = harness.evaluate(DoubleArray(64)).gradient
+        val atLatent = harness.evaluate(latent).gradient
+        val normalLatent = harness.applyNormalOperator(latent)
+
+        for (i in latent.indices) {
+            val expected = normalLatent[i] + atZero[i]
+            assertTrue("gradient mismatch at $i: ${atLatent[i]} vs $expected",
+                abs(atLatent[i] - expected) <= 2e-12 * maxOf(1.0, abs(expected)))
+        }
+    }
+
+    @Test
+    fun `rank deficient system preserves initial nullspace component`() {
+        val field = field(0f, 0f)
+        val generator = ExperimentalMultiFrameSolverHarness(
+            listOf(field), listOf(DoubleArray(16)), 2
+        )
+        val truth = DoubleArray(64) { 0.25 }
+        val observation = generator.predict(0, truth)
+        val harness = ExperimentalMultiFrameSolverHarness(listOf(field), listOf(observation), 2)
+
+        // A checkerboard within each 2x2 sensor footprint has zero area average,
+        // so it lies in the nullspace of this single-frame downsampling operator.
+        val initial = DoubleArray(64)
+        for (y in 0 until 4) {
+            for (x in 0 until 4) {
+                val base = (2 * y) * 8 + 2 * x
+                initial[base] = 0.5
+                initial[base + 1] = -0.5
+                initial[base + 8] = -0.5
+                initial[base + 9] = 0.5
+            }
+        }
+
+        val result = ExperimentalMultiFrameConjugateGradient(harness).solve(
+            initial, maxIterations = 8,
+            relativeGradientTolerance = 1e-10, absoluteGradientTolerance = 1e-12
+        )
+
+        assertTrue("termination=${result.termination}", result.converged)
+        for (y in 0 until 4) {
+            for (x in 0 until 4) {
+                val base = (2 * y) * 8 + 2 * x
+                val block = doubleArrayOf(
+                    result.solution[base], result.solution[base + 1],
+                    result.solution[base + 8], result.solution[base + 9]
+                )
+                assertEquals(0.25, block.average(), 1e-10)
+                assertEquals(1.0, block[0] - block[1], 1e-10)
+                assertEquals(1.0, block[0] - block[2], 1e-10)
+                assertEquals(1.0, block[3] - block[1], 1e-10)
+            }
+        }
+    }
+
+    @Test
+    fun `one iteration limit reports max iterations without false convergence`() {
+        val fields = listOf(field(0f, 0f), field(0.25f, -0.125f), field(-0.2f, 0.15f))
+        val generator = ExperimentalMultiFrameSolverHarness(
+            fields, List(fields.size) { DoubleArray(16) }, 2
+        )
+        val random = Random(8821)
+        val truth = DoubleArray(64) { random.nextDouble(-0.8, 0.8) }
+        val observations = fields.indices.map { generator.predict(it, truth) }
+        val harness = ExperimentalMultiFrameSolverHarness(fields, observations, 2)
+        val initial = DoubleArray(64) { (it % 7 - 3.0) / 11.0 }
+
+        val result = ExperimentalMultiFrameConjugateGradient(harness).solve(
+            initial, maxIterations = 1,
+            relativeGradientTolerance = 1e-30, absoluteGradientTolerance = 1e-30
+        )
+
+        assertEquals(ExperimentalMultiFrameConjugateGradient.Termination.MAX_ITERATIONS,
+            result.termination)
+        assertEquals(1, result.iterations)
+        assertTrue(result.finalObjective < result.initialObjective)
+        assertTrue(result.finalGradientNorm > 0.0)
+        assertTrue(result.solution.all { it.isFinite() })
+    }
+
 }
