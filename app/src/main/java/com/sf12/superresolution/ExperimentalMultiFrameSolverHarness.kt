@@ -76,6 +76,22 @@ internal class ExperimentalMultiFrameSolverHarness(
         return Evaluation(objective, gradient)
     }
 
+    /** Applies the normal operator H = sum_k A_k^T A_k without forming a matrix. */
+    fun applyNormalOperator(values: DoubleArray): DoubleArray {
+        require(values.size == latentHeight * latentWidth) {
+            "Normal-operator input size does not match the high-resolution grid."
+        }
+        require(values.all { it.isFinite() }) { "Normal-operator input must be finite." }
+        val result = DoubleArray(values.size)
+        for (operator in operators) {
+            val projected = operator.apply(values)
+            val contribution = operator.adjoint(projected)
+            for (i in result.indices) result[i] += contribution[i]
+        }
+        require(result.all { it.isFinite() }) { "Normal-operator result is not finite." }
+        return result
+    }
+
     fun predict(frameIndex: Int, latent: DoubleArray): DoubleArray {
         require(frameIndex in operators.indices) { "Frame index out of range." }
         require(latent.size == latentHeight * latentWidth) {
