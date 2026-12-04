@@ -53,7 +53,7 @@ internal class SrMotionWarpGrid private constructor(
                 }
             }
             return SrMotionWarpGrid(
-                scale, outputHeight / scale, outputWidth / scale,
+                scale, outputHeight, outputWidth,
                 outputHeight, outputWidth, sourceY, sourceX
             )
         }
