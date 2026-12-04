@@ -8,6 +8,7 @@ import android.graphics.BitmapRegionDecoder
 import android.graphics.Matrix
 import android.graphics.Rect
 import android.net.Uri
+import android.util.Log
 import android.os.ParcelFileDescriptor
 import java.io.BufferedOutputStream
 import java.io.Closeable
@@ -19,6 +20,8 @@ import java.util.zip.CRC32
 import java.util.zip.Deflater
 import java.util.zip.DeflaterOutputStream
 import kotlin.math.*
+
+private const val GPU_DIAGNOSTIC_TAG = "SR_GPU_DIAG"
 
 internal data class SrFrame(
     val uri: Uri, val rawWidth: Int, val rawHeight: Int, val orientation: Int,
@@ -76,6 +79,13 @@ internal object TiledMultiFrameSr {
         var gpu: Gles31GatherBackend? = if (useGather && !referenceOnly) {
             Gles31GatherBackend.createOrNull()
         } else null
+        if (useGather && !referenceOnly) {
+            Log.i(
+                GPU_DIAGNOSTIC_TAG,
+                if (gpu != null) "GPU_BACKEND_ACTIVE=GLES31_GATHER"
+                else "GPU_BACKEND_UNAVAILABLE reason=${Gles31GatherBackend.lastInitialisationError ?: "GPU context unavailable"}"
+            )
+        }
         if (useGather && !referenceOnly && gpu == null) {
             gpuFallbackReason = Gles31GatherBackend.lastInitialisationError ?: "GPU context unavailable"
         }
@@ -147,7 +157,12 @@ internal object TiledMultiFrameSr {
                     val bandH = min(BAND_HEIGHT, oh - bandY)
                     val bandPixels = ow * bandH
                     if (gpu != null) {
-                        gpu.beginBand(ow, bandH)
+                        try {
+                            gpu.beginBand(ow, bandH)
+                        } catch (error: Throwable) {
+                            Log.e(GPU_DIAGNOSTIC_TAG, "RUNTIME_BEGIN_BAND", error)
+                            throw error
+                        }
                     } else if (useFloatFusion) {
                         val sums = gatherSums!!
                         if (sums.size < bandPixels * 4) gatherSums = FloatArray(bandPixels * 4) else sums.fill(0f)
@@ -194,7 +209,12 @@ internal object TiledMultiFrameSr {
                             baseY = sy0
                             if (useGather) {
                                 if (gpu != null) {
-                                    gpu.prepareReferenceStats(region, sy0, bandY, scale, w, h)
+                                    try {
+                                        gpu.prepareReferenceStats(region, sy0, bandY, scale, w, h)
+                                    } catch (error: Throwable) {
+                                        Log.e(GPU_DIAGNOSTIC_TAG, "RUNTIME_PREPARE_REFERENCE_STATS", error)
+                                        throw error
+                                    }
                                 } else {
                                     referenceStats = AdaptiveGatherReconstruction.buildReferenceStats(
                                         input, region.width, region.height, sy0, bandY, bandH, ow, scale
@@ -206,12 +226,17 @@ internal object TiledMultiFrameSr {
                         if (referenceOnly) {
                             // The baseline deliberately bypasses registration, fusion and back-projection.
                         } else if (gpu != null) {
-                            gpu.accumulateFrame(
-                                region, sy0, bandY, scale, w, h, frameWeight(shift),
-                                i == referenceIndex, shift.motion.toGpuGrid(),
-                                shift.motion.gpuGridColumns, shift.motion.gpuGridRows,
-                                shift.motion.gpuPreviewWidth, shift.motion.gpuPreviewHeight
-                            )
+                            try {
+                                gpu.accumulateFrame(
+                                    region, sy0, bandY, scale, w, h, frameWeight(shift),
+                                    i == referenceIndex, shift.motion.toGpuGrid(),
+                                    shift.motion.gpuGridColumns, shift.motion.gpuGridRows,
+                                    shift.motion.gpuPreviewWidth, shift.motion.gpuPreviewHeight
+                                )
+                            } catch (error: Throwable) {
+                                Log.e(GPU_DIAGNOSTIC_TAG, "RUNTIME_ACCUMULATE_FRAME", error)
+                                throw error
+                            }
                         } else if (useGather) {
                             AdaptiveGatherReconstruction.accumulateFrame(
                                 input ?: error("CPU gather pixels were not decoded."), region.width, region.height, sy0, bandY, ow, bandH, scale,
@@ -240,7 +265,14 @@ internal object TiledMultiFrameSr {
                     }
 
                     val base = basePixels ?: error("Could not decode reference frame region.")
-                    val gpuGatherSums = if (useGather && gpu != null) gpu.readAccumulation() else null
+                    val gpuGatherSums = if (useGather && gpu != null) {
+                        try {
+                            gpu.readAccumulation()
+                        } catch (error: Throwable) {
+                            Log.e(GPU_DIAGNOSTIC_TAG, "RUNTIME_READ_ACCUMULATION", error)
+                            throw error
+                        }
+                    } else null
                     val integerSums = if (useFloatFusion) null else cpuSums!!
                     val floatingSums = if (useFloatFusion) gpuGatherSums ?: gatherSums!! else null
                     val row = ByteArray(ow * 3)
