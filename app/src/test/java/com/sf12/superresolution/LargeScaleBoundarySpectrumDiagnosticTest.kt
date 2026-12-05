@@ -50,7 +50,14 @@ class LargeScaleBoundarySpectrumDiagnosticTest {
     }
     private fun scale(x: DoubleArray, a: Double) = DoubleArray(x.size) { x[it] * a }
 
-    private fun motionField(width: Int, height: Int, phase: Double): SrMotionField {
+    private data class MotionSetup(
+        val field: SrMotionField,
+        val phase: Double,
+        val dxPreview: FloatArray,
+        val dyPreview: FloatArray
+    )
+
+    private fun motionField(width: Int, height: Int, phase: Double): MotionSetup {
         val columns = 17
         val rows = 13
         val sx = (width - 1f) / (columns - 1)
@@ -66,7 +73,7 @@ class LargeScaleBoundarySpectrumDiagnosticTest {
             dy[i] = (0.6 * kotlin.math.cos(2.0 * Math.PI * px / 10.0 + phase * 0.2) *
                 kotlin.math.sin(2.0 * Math.PI * py / 9.0 + phase)).toFloat()
         }
-        return SrMotionField(
+        val field = SrMotionField(
             sourceWidth = width, sourceHeight = height,
             previewWidth = width, previewHeight = height,
             originX = 0f, originY = 0f,
@@ -75,6 +82,7 @@ class LargeScaleBoundarySpectrumDiagnosticTest {
             dxPreview = dx, dyPreview = dy,
             confidenceValues = FloatArray(columns * rows) { 1f }
         )
+        return MotionSetup(field, phase, dx.copyOf(), dy.copyOf())
     }
 
     private fun sharedFields() = List(FRAMES) { motionField(LR_W, LR_H, it * 0.67) }
@@ -138,10 +146,10 @@ class LargeScaleBoundarySpectrumDiagnosticTest {
         fun maskObservation(y: DoubleArray) = DoubleArray(y.size) { y[it] * mask[it] }
     }
 
-    private fun buildFrames(mode: Mode, fields: List<SrMotionField>): List<Frame> {
+    private fun buildFrames(mode: Mode, fields: List<MotionSetup>): List<Frame> {
         val down = AreaDownsample2D(HR_H, HR_W, SCALE)
-        return fields.map { field ->
-            val grid = SrMotionWarpGrid.fromMotionField(field, SCALE)
+        return fields.map { setup ->
+            val grid = SrMotionWarpGrid.fromMotionField(setup.field, SCALE)
             val mask = DoubleArray(LR_W * LR_H) { i ->
                 if (mode != Mode.C_INTERIOR) 1.0 else {
                     val x = i % LR_W; val y = i / LR_W
@@ -356,6 +364,7 @@ class LargeScaleBoundarySpectrumDiagnosticTest {
 
     private data class Weak(
         val values: DoubleArray, val residuals: DoubleArray,
+        val relativeResiduals: DoubleArray,
         val vectors: Array<DoubleArray>, val lowerGap: Double,
         val upperGap: Double, val poolDimension: Int
     )
@@ -398,7 +407,14 @@ class LargeScaleBoundarySpectrumDiagnosticTest {
             val hv=model.normal(unit)
             norm(DoubleArray(N){hv[it]-values[mode]*unit[it]})
         }
-        return Weak(values,residuals,vectors,values[K-1]-values[K-2],values[K]-values[K-1],pooled.size)
+        val relativeResiduals=DoubleArray(K+1){mode->
+            val vector=DoubleArray(N)
+            for(i in pooled.indices) axpy(vector,eig.vectors[i][mode],pooled[i])
+            val unit=scale(vector,1.0/norm(vector))
+            val hv=model.normal(unit)
+            residuals[mode]/max(1e-30,max(norm(hv),abs(values[mode])))
+        }
+        return Weak(values,residuals,relativeResiduals,vectors,values[K-1]-values[K-2],values[K]-values[K-1],pooled.size)
     }
 
     private data class Node(val value: Double,val weight: Double,val residual: Double)
@@ -408,9 +424,16 @@ class LargeScaleBoundarySpectrumDiagnosticTest {
         return eig.values.indices.map{i->Node(eig.values[i],normSquared*eig.vectors[0][i]*eig.vectors[0][i],run.terminalBeta*abs(eig.vectors[last][i]))}
     }
     private data class Probe(val coarse: List<Node>,val fine: List<Node>)
+    private data class RitzInterval(
+        val probeIndex: Int,
+        val ritzIndex: Int,
+        val lower: Double,
+        val upper: Double
+    )
     private data class RankLine(
         val factor: Double,val threshold: Double,val below: Double,val ci95: Double,
         val effectiveRank: Double,val delta: Double,val straddling: Int,
+        val unresolvedIntervals: List<RitzInterval>,
         val envelopeLow: Double,val envelopeHigh: Double,val status: String
     )
     private data class RankResult(val lambdaMax: Double,val lines: List<RankLine>)
@@ -432,12 +455,21 @@ class LargeScaleBoundarySpectrumDiagnosticTest {
             val variance=fine.sumOf{(it-mean)*(it-mean)}/max(1,fine.size-1).toDouble()
             val ci=2.365*sqrt(variance/fine.size)
             val delta=abs(coarse.average()-mean)
-            val crossing=probes.flatMap{it.fine}.filter{it.value-it.residual<=threshold && it.value+it.residual>=threshold}
+            val crossing=mutableListOf<RitzInterval>()
+            for (probeIndex in probes.indices) {
+                for ((ritzIndex,node) in probes[probeIndex].fine.withIndex()) {
+                    val lower=node.value-node.residual
+                    val upper=node.value+node.residual
+                    if (lower<=threshold && upper>=threshold) {
+                        crossing += RitzInterval(probeIndex,ritzIndex,max(0.0,lower),upper)
+                    }
+                }
+            }
             val nearest=probes.map{p->p.fine.minBy{abs(it.value-threshold)}}
             val low=max(0.0,nearest.minOf{it.value-it.residual})
             val high=nearest.maxOf{it.value+it.residual}
             val unresolved=crossing.isNotEmpty() || delta>max(1.0,ci)
-            RankLine(factor,threshold,mean,ci,N.toDouble()-mean,delta,crossing.size,low,high,
+            RankLine(factor,threshold,mean,ci,N.toDouble()-mean,delta,crossing.size,crossing,low,high,
                 if(unresolved)"UNRESOLVED" else "STOCHASTIC_ESTIMATE_ONLY")
         }
         return RankResult(lambdaMax,lines)
@@ -457,7 +489,8 @@ class LargeScaleBoundarySpectrumDiagnosticTest {
     private fun jarr(values:Iterable<Double>)=values.joinToString(prefix="[",postfix="]"){jnum(it)}
     private fun jweak(w:Weak):String {
         val modes=(0..K).joinToString(prefix="[",postfix="]"){i->
-            "{\"index\":"+(i+1)+",\"eigenvalue\":"+jnum(w.values[i])+",\"explicitRitzResidual\":"+jnum(w.residuals[i])+"}"
+            "{\"index\":"+(i+1)+",\"eigenvalue\":"+jnum(w.values[i])+",\"explicitRitzResidual\":"+jnum(w.residuals[i])+
+                ",\"relativeRitzResidual\":"+jnum(w.relativeResiduals[i])+"}"
         }
         return "{\"predeclaredK\":$K,\"poolDimension\":${w.poolDimension},\"lowestRitzPairs\":$modes,"+
             "\"gapBelowLambdaK\":${jnum(w.lowerGap)},\"gapAboveLambdaK\":${jnum(w.upperGap)}}"
@@ -466,7 +499,9 @@ class LargeScaleBoundarySpectrumDiagnosticTest {
         "{\"factor\":${jnum(r.factor)},\"threshold\":${jnum(r.threshold)},"+
             "\"estimatedEigenvaluesBelow\":${jnum(r.below)},\"countConfidence95HalfWidth\":${jnum(r.ci95)},"+
             "\"effectiveRankEstimate\":${jnum(r.effectiveRank)},\"coarseFineCountDelta\":${jnum(r.delta)},"+
-            "\"straddlingRitzIntervalCount\":${r.straddling},\"unresolvedSpectralEnvelopeFromNearestRitz\":[${jnum(r.envelopeLow)},${jnum(r.envelopeHigh)}],"+
+            "\"straddlingRitzIntervalCount\":${r.straddling},\"unresolvedRitzIntervals\":${r.unresolvedIntervals.joinToString(prefix=\"[\",postfix=\"]\"){x->"+
+                "\"{\\\"probe\\\":${x.probeIndex},\\\"ritzIndex\\\":${x.ritzIndex},\\\"lower\\\":${jnum(x.lower)},\\\"upper\\\":${jnum(x.upper)}}\"}},"+
+            "\"unresolvedSpectralEnvelopeFromNearestRitz\":[${jnum(r.envelopeLow)},${jnum(r.envelopeHigh)}],"+
             "\"status\":${jstr(r.status)}}"
     }
     private fun jcg(c:CgResult)=c.history.joinToString(prefix="{\"termination\":${jstr(c.termination)},\"iterations\":${c.history.last().iteration},\"trajectory\":[",postfix="]}"){p->
@@ -477,8 +512,8 @@ class LargeScaleBoundarySpectrumDiagnosticTest {
     private fun jangles(a:List<Angles>)=a.joinToString(prefix="[",postfix="]"){
         "{\"left\":${jstr(it.left)},\"right\":${jstr(it.right)},\"principalAnglesDegrees\":${jarr(it.degrees.asIterable())}}"
     }
-    private fun jmotion(fields:List<SrMotionField>)=fields.mapIndexed{i,f->
-        "{\"frame\":$i,\"phase\":${jnum(i*0.67)},\"columns\":17,\"rows\":13,"+
+    private fun jmotion(fields:List<MotionSetup>)=fields.mapIndexed{i,f->
+        "{\"frame\":$i,\"phase\":${jnum(f.phase)},\"columns\":17,\"rows\":13,"+
             "\"dxPreview\":${jarr(f.dxPreview.map{it.toDouble()})},\"dyPreview\":${jarr(f.dyPreview.map{it.toDouble()})}}"
     }.joinToString(prefix="[",postfix="]")
 
@@ -523,6 +558,7 @@ class LargeScaleBoundarySpectrumDiagnosticTest {
             val weak=weakSubspace(m)
             assertTrue("${m.mode} finite low eigenvalues",weak.values.all{it.isFinite()})
             assertTrue("${m.mode} finite Ritz residuals",weak.residuals.all{it.isFinite()})
+            assertTrue("${m.mode} finite relative Ritz residuals",weak.relativeResiduals.all{it.isFinite()})
             assertTrue("${m.mode} finite eigengaps",weak.lowerGap.isFinite()&&weak.upperGap.isFinite())
             ranks[m.mode]=rank
             weaks[m.mode]=weak
@@ -535,6 +571,7 @@ class LargeScaleBoundarySpectrumDiagnosticTest {
             assertEquals("${m.mode} deterministic trajectory",first.history,second.history)
             assertEquals("${m.mode} deterministic termination",first.termination,second.termination)
             assertTrue("${m.mode} objective decreased",first.history.last().objective<first.history.first().objective)
+            assertTrue("${m.mode} gradient norm decreased",first.history.last().gradientNorm<first.history.first().gradientNorm)
             assertTrue("${m.mode} objective non-increasing",first.history.zipWithNext().all{(x,y)->
                 y.objective<=x.objective+128.0*Math.ulp(max(1.0,abs(x.objective)))
             })
