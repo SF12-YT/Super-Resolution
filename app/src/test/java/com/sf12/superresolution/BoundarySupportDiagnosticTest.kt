@@ -28,10 +28,10 @@ class BoundarySupportDiagnosticTest {
                 val y0=floor(ys[p]).toInt(); val x0=floor(xs[p]).toInt()
                 val fy=ys[p]-y0; val fx=xs[p]-x0
                 out[p] =
-                    input[boundaryClamp(y0,h)*w+clamp(x0,w)]*(1-fy)*(1-fx) +
-                    input[clamp(y0,h)*w+clamp(x0+1,w)]*(1-fy)*fx +
-                    input[clamp(y0+1,h)*w+clamp(x0,w)]*fy*(1-fx) +
-                    input[clamp(y0+1,h)*w+clamp(x0+1,w)]*fy*fx
+                    input[boundaryClamp(y0,h)*w+boundaryClamp(x0,w)]*(1-fy)*(1-fx) +
+                    input[boundaryClamp(y0,h)*w+boundaryClamp(x0+1,w)]*(1-fy)*fx +
+                    input[boundaryClamp(y0+1,h)*w+boundaryClamp(x0,w)]*fy*(1-fx) +
+                    input[boundaryClamp(y0+1,h)*w+boundaryClamp(x0+1,w)]*fy*fx
             }
             return out
         }
@@ -41,10 +41,10 @@ class BoundarySupportDiagnosticTest {
             for (p in 0 until n) {
                 val y0=floor(ys[p]).toInt(); val x0=floor(xs[p]).toInt()
                 val fy=ys[p]-y0; val fx=xs[p]-x0; val v=values[p]
-                out[clamp(y0,h)*w+clamp(x0,w)] += v*(1-fy)*(1-fx)
-                out[clamp(y0,h)*w+clamp(x0+1,w)] += v*(1-fy)*fx
-                out[clamp(y0+1,h)*w+clamp(x0,w)] += v*fy*(1-fx)
-                out[clamp(y0+1,h)*w+clamp(x0+1,w)] += v*fy*fx
+                out[boundaryClamp(y0,h)*w+boundaryClamp(x0,w)] += v*(1-fy)*(1-fx)
+                out[boundaryClamp(y0,h)*w+boundaryClamp(x0+1,w)] += v*(1-fy)*fx
+                out[boundaryClamp(y0+1,h)*w+boundaryClamp(x0,w)] += v*fy*(1-fx)
+                out[boundaryClamp(y0+1,h)*w+boundaryClamp(x0+1,w)] += v*fy*fx
             }
             return out
         }
@@ -81,7 +81,7 @@ class BoundarySupportDiagnosticTest {
             }
             return j to g
         }
-        fun parity(k:Int,x:DoubleArray,y:DoubleArray)=boundaryDot(frames[k].apply(x),y)-dot(x,frames[k].adjoint(y))
+        fun parity(k:Int,x:DoubleArray,y:DoubleArray)=boundaryDot(frames[k].apply(x),y)-boundaryDot(x,frames[k].adjoint(y))
     }
     private fun field(dx:Float,dy:Float)=SrMotionField(
         sourceWidth=4,sourceHeight=4,previewWidth=4,previewHeight=4,
@@ -152,16 +152,16 @@ class BoundarySupportDiagnosticTest {
     private data class Cg(val objectives:List<Double>,val gradients:List<Double>,val x:DoubleArray)
     private fun cg(m:Model,start:DoubleArray,limit:Int):Cg {
         var x=start.copyOf();var (j,g)=m.eval(x);val objectives=mutableListOf(j)
-        var r=DoubleArray(64){-g[it]};var p=r.copyOf();var rr=dot(r,r)
+        var r=DoubleArray(64){-g[it]};var p=r.copyOf();var rr=boundaryDot(r,r)
         val norms=mutableListOf(sqrt(rr))
         repeat(limit) {
             if(rr<1e-28)return@repeat
-            val hp=m.normal(p);val curvature=dot(p,hp)
+            val hp=m.normal(p);val curvature=boundaryDot(p,hp)
             if(!(curvature>0.0)||!curvature.isFinite())return@repeat
             val alpha=rr/curvature;if(!(alpha>0.0)||!alpha.isFinite())return@repeat
             for(i in 0 until 64)x[i]+=alpha*p[i]
             val nextEval=m.eval(x);j=nextEval.first;g=nextEval.second
-            r=DoubleArray(64){-g[it]};val next=dot(r,r)
+            r=DoubleArray(64){-g[it]};val next=boundaryDot(r,r)
             objectives+=j;norms+=sqrt(next)
             if(!next.isFinite()||next<1e-28){rr=next;return@repeat}
             val beta=next/rr;for(i in 0 until 64)p[i]=r[i]+beta*p[i];rr=next
@@ -183,7 +183,7 @@ class BoundarySupportDiagnosticTest {
         return hi/all
     }
 
-    @Test fun `all three configurations preserve exact adjointness\`() {
+    @Test fun `all three configurations preserve exact adjointness`() {
         val rng=Random(20261205);val x=DoubleArray(64){rng.nextDouble(-1.0,1.0)}
         val y=DoubleArray(16){rng.nextDouble(-1.0,1.0)}
         for(mode in Mode.values()){
@@ -191,11 +191,11 @@ class BoundarySupportDiagnosticTest {
             for(k in 0 until 5)assertTrue("$mode frame=$k parity=\${m.parity(k,x,y)}",abs(m.parity(k,x,y))<2e-12)
             val h1=m.normal(x);val h2=m.normal(x)
             for(i in 0 until 64)assertEquals("$mode repeat",h1[i],h2[i],0.0)
-            assertTrue("$mode PSD",dot(x,h1)>=-1e-11)
+            assertTrue("$mode PSD",boundaryDot(x,h1)>=-1e-11)
         }
     }
 
-    @Test fun \`boundary spectrum weakest modes and CG trajectories are measured\`() {
+    @Test fun `boundary spectrum weakest modes and CG trajectories are measured`() {
         val rng=Random(420512);val truth=DoubleArray(64){rng.nextDouble(-.8,.8)}
         val initial=DoubleArray(64){rng.nextDouble(-.2,.2)}
         val empty=List(5){DoubleArray(16)}
