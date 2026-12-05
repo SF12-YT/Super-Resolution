@@ -839,6 +839,8 @@ private data class ModularPrimeRank(
         val rightResidualCorrelationMatrix: Array<DoubleArray>,
         val leftMaximumAbsoluteOffDiagonalCorrelation: Double,
         val rightMaximumAbsoluteOffDiagonalCorrelation: Double,
+        val maximumFrozenLeftProjectionLeakage: Double,
+        val maximumFrozenRightProjectionLeakage: Double,
         val correlationNormFloor: Double
     )
     private data class ThickRestartIteration(
@@ -900,10 +902,14 @@ private data class ModularPrimeRank(
     }
     private fun maximumAbsoluteOffDiagonalCorrelation(matrix: Array<DoubleArray>): Double {
         var maximum = 0.0
+        var found = false
         for (i in matrix.indices) for (j in matrix.indices) {
-            if (i != j && matrix[i][j].isFinite()) maximum = max(maximum, abs(matrix[i][j]))
+            if (i != j && matrix[i][j].isFinite()) {
+                maximum = max(maximum, abs(matrix[i][j]))
+                found = true
+            }
         }
-        return maximum
+        return if (found) maximum else Double.NaN
     }
 
     private fun frozenBasisInnovationAudit(
@@ -918,6 +924,8 @@ private data class ModularPrimeRank(
         val leftInnovations = ArrayList<DoubleArray>(retained.size)
         val rightInnovations = ArrayList<DoubleArray>(retained.size)
         val traces = ArrayList<FrozenBasisInnovationTrace>(retained.size)
+        var maximumFrozenLeftProjectionLeakage = 0.0
+        var maximumFrozenRightProjectionLeakage = 0.0
 
         for ((index, pair) in retained.withIndex()) {
             val sigma = pair.check.singularValueRitz
@@ -932,8 +940,14 @@ private data class ModularPrimeRank(
             // 12 retained Ritz vectors; no earlier residual correction can mask it.
             val leftInnovation = rawLeft.copyOf()
             val rightInnovation = rawRight.copyOf()
-            reorthogonalize(leftInnovation, frozenLeftBasis)
-            reorthogonalize(rightInnovation, frozenRightBasis)
+            maximumFrozenLeftProjectionLeakage = max(
+                maximumFrozenLeftProjectionLeakage,
+                reorthogonalize(leftInnovation, frozenLeftBasis)
+            )
+            maximumFrozenRightProjectionLeakage = max(
+                maximumFrozenRightProjectionLeakage,
+                reorthogonalize(rightInnovation, frozenRightBasis)
+            )
             val leftInnovationNorm = norm(leftInnovation)
             val rightInnovationNorm = norm(rightInnovation)
             leftInnovations += leftInnovation
@@ -976,6 +990,8 @@ private data class ModularPrimeRank(
             traces, leftGram, leftCorrelation, rightGram, rightCorrelation,
             maximumAbsoluteOffDiagonalCorrelation(leftCorrelation),
             maximumAbsoluteOffDiagonalCorrelation(rightCorrelation),
+            maximumFrozenLeftProjectionLeakage,
+            maximumFrozenRightProjectionLeakage,
             correlationNormFloor
         )
     }
@@ -3044,7 +3060,7 @@ private fun jgolubKahan(d: GolubKahanDiagnostic): String {
             }
             val frozenAudit = step.frozenBasisInnovationAudit
             val change = step.maximumRelativeChangeFromPreviousRestart?.let { jnum(it) } ?: "null"
-            """{"restart":${step.restart},"projectedDimension":${step.projectedDimension},"appendedCorrectionPairs":${step.appendedCorrectionPairs},"maximumRelativeChangeFromPreviousRestart":$change,"frozenBasisInnovation":{"basisDefinition":"each residual independently reorthogonalized against immutable copies of the same retained 12 left/right Ritz vectors; no residual correction is appended during this pass","correlationNormFloor":${jnum(frozenAudit.correlationNormFloor)},"pairs":$frozenPairs,"leftResidualGramMatrix":${jmatrix(frozenAudit.leftResidualGramMatrix)},"leftResidualNormalizedCorrelationMatrix":${jmatrix(frozenAudit.leftResidualCorrelationMatrix)},"leftMaximumAbsoluteOffDiagonalCorrelation":${jnum(frozenAudit.leftMaximumAbsoluteOffDiagonalCorrelation)},"rightResidualGramMatrix":${jmatrix(frozenAudit.rightResidualGramMatrix)},"rightResidualNormalizedCorrelationMatrix":${jmatrix(frozenAudit.rightResidualCorrelationMatrix)},"rightMaximumAbsoluteOffDiagonalCorrelation":${jnum(frozenAudit.rightMaximumAbsoluteOffDiagonalCorrelation)}},"sequentialCorrectionExpansionTrace":$expansionTrace,"smallestRitzPairs":$pairs}"""
+            """{"restart":${step.restart},"projectedDimension":${step.projectedDimension},"appendedCorrectionPairs":${step.appendedCorrectionPairs},"maximumRelativeChangeFromPreviousRestart":$change,"frozenBasisInnovation":{"basisDefinition":"each residual independently reorthogonalized against immutable copies of the same retained 12 left/right Ritz vectors; no residual correction is appended during this pass","correlationNormFloor":${jnum(frozenAudit.correlationNormFloor)},"maximumFrozenLeftProjectionLeakage":${jnum(frozenAudit.maximumFrozenLeftProjectionLeakage)},"maximumFrozenRightProjectionLeakage":${jnum(frozenAudit.maximumFrozenRightProjectionLeakage)},"pairs":$frozenPairs,"leftResidualGramMatrix":${jmatrix(frozenAudit.leftResidualGramMatrix)},"leftResidualNormalizedCorrelationMatrix":${jmatrix(frozenAudit.leftResidualCorrelationMatrix)},"leftMaximumAbsoluteOffDiagonalCorrelation":${jnum(frozenAudit.leftMaximumAbsoluteOffDiagonalCorrelation)},"rightResidualGramMatrix":${jmatrix(frozenAudit.rightResidualGramMatrix)},"rightResidualNormalizedCorrelationMatrix":${jmatrix(frozenAudit.rightResidualCorrelationMatrix)},"rightMaximumAbsoluteOffDiagonalCorrelation":${jnum(frozenAudit.rightMaximumAbsoluteOffDiagonalCorrelation)}},"sequentialCorrectionExpansionTrace":$expansionTrace,"smallestRitzPairs":$pairs}"""
         }
         return """{"rows":${d.rows},"columns":${d.columns},"startingSeed":${d.startingSeed},"requestedInitialKrylovPairs":${d.requestedInitialKrylovPairs},"actualInitialKrylovPairs":${d.actualInitialKrylovPairs},"requestedRestarts":${d.requestedRestarts},"actualRestarts":${d.actualRestarts},"retainedRitzPairs":${d.retainedRitzPairs},"maximumBasisOrthogonalityLeakage":${jnum(d.maximumBasisOrthogonalityLeakage)},"initialCompatibleLeftVectorNorm":${jnum(d.initialCompatibleLeftVectorNorm)},"rowSpacePreservedByConstruction":${d.rowSpacePreservedByConstruction},"initialization":"u0=normalize(A_C z); v1=normalize(A_C^T u0), u0 in range(A_C)","rightSpaceInvariant":"right vectors are A_C^T images or row-space combinations and A_C^T residuals; no numerical nullspace projector is assembled","method":"THICK_RESTARTED_TWO_SIDED_RESIDUAL_EXPANSION_WITH_FROZEN_BASIS_GRAM_AUDIT","operatorApplication":"direct A_C and A_C^T; no global A_C^T A_C formation","relativeResidualTolerance":${d.relativeResidualTolerance},"relativeStabilityTolerance":${d.relativeStabilityTolerance},"weakestRitzPairsConverged":${d.weakestRitzPairsConverged},"stableAcrossLastRestarts":${d.stableAcrossLastRestarts},"iterations":$history,"interpretation":"Frozen-basis innovation is measured independently for each retained pair against the same immutable retained bases before sequential corrections; Gram and normalized-correlation matrices show dependence among these innovations. Sequential expansion is reported separately. Correlations for innovations below correlationNormFloor are null. Existing two-sided residual and cross-restart stability gates are unchanged; no smallest-nonzero singular value is inferred unless both gates pass."}"""
     }
@@ -3218,7 +3234,19 @@ private fun jcombined54(d: Combined54Check): String {
                 .all { it.correctionExpansionTrace.size == 12 })
         assertTrue("C frozen-basis audit must independently trace all 12 retained pairs",
             cThickRestartedGolubKahan.iterations.all {
-                it.frozenBasisInnovationAudit.pairTraces.size == 12
+                val audit = it.frozenBasisInnovationAudit
+                audit.pairTraces.size == 12 &&
+                    audit.pairTraces.all { pair ->
+                        pair.singularValueRitz.isFinite() &&
+                            pair.rawLeftResidualNorm.isFinite() &&
+                            pair.frozenLeftInnovationNorm.isFinite() &&
+                            pair.frozenLeftInnovationFraction.isFinite() &&
+                            pair.rawRightResidualNorm.isFinite() &&
+                            pair.frozenRightInnovationNorm.isFinite() &&
+                            pair.frozenRightInnovationFraction.isFinite()
+                    } &&
+                    audit.maximumFrozenLeftProjectionLeakage.isFinite() &&
+                    audit.maximumFrozenRightProjectionLeakage.isFinite()
             })
         assertTrue("C frozen-basis matrices must be 12 by 12",
             cThickRestartedGolubKahan.iterations.all { step ->
@@ -3230,7 +3258,11 @@ private fun jcombined54(d: Combined54Check): String {
                     audit.rightResidualGramMatrix.size == 12 &&
                     audit.rightResidualGramMatrix.all { it.size == 12 } &&
                     audit.rightResidualCorrelationMatrix.size == 12 &&
-                    audit.rightResidualCorrelationMatrix.all { it.size == 12 }
+                    audit.rightResidualCorrelationMatrix.all { it.size == 12 } &&
+                    audit.leftResidualGramMatrix.all { row -> row.all { it.isFinite() } } &&
+                    audit.rightResidualGramMatrix.all { row -> row.all { it.isFinite() } } &&
+                    audit.leftResidualCorrelationMatrix.all { row -> row.all { it.isFinite() || it.isNaN() } } &&
+                    audit.rightResidualCorrelationMatrix.all { row -> row.all { it.isFinite() || it.isNaN() } }
             })
         assertEquals("C Golub-Kahan measurement-row count", 3300, cGolubKahan.rows)
         assertEquals("C Golub-Kahan latent-column count", N, cGolubKahan.columns)
