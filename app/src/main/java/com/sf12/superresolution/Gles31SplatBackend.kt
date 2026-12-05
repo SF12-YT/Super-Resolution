@@ -268,7 +268,10 @@ internal class Gles31SplatBackend private constructor() : Closeable {
                 if (src.x >= srcSize.x || src.y >= srcSize.y) return;
                 vec4 rgba = imageLoad(uFrame, src);
 
-                vec2 position = (vec2(float(src.x), float(uSourceY + src.y)) - vec2(uDx, uDy)) * float(uScale);
+                vec2 sourcePosition = vec2(float(src.x), float(uSourceY + src.y)) - vec2(uDx, uDy);
+                // Use the same pixel-centre convention as the CPU reconstruction:
+                // HR = (LR + 0.5) * scale - 0.5.
+                vec2 position = (sourcePosition + vec2(0.5)) * float(uScale) - vec2(0.5);
                 position.y -= float(uBandY);
                 ivec2 origin = ivec2(floor(position));
                 vec2 fraction = fract(position);

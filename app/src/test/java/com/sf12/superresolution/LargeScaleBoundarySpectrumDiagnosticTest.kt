@@ -1,0 +1,2216 @@
+package com.sf12.superresolution
+
+import java.io.File
+import kotlin.math.abs
+import kotlin.math.acos
+import kotlin.math.hypot
+import kotlin.math.max
+import kotlin.math.sqrt
+import kotlin.random.Random
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+/** Isolated 3,072-variable A/B/C diagnostic; no production reconstruction code is changed. */
+class LargeScaleBoundarySpectrumDiagnosticTest {
+    private enum class Mode { A_ZERO, B_CLAMPED, C_INTERIOR }
+
+    private companion object {
+        const val LR_W = 32
+        const val LR_H = 24
+        const val SCALE = 2
+        const val HR_W = LR_W * SCALE
+        const val HR_H = LR_H * SCALE
+        const val N = HR_W * HR_H
+        const val FRAMES = 5
+        const val K = 8
+        const val EIGEN_BLOCK_SIZE = 12
+        const val EIGEN_MAX_ITERATIONS = 650
+        const val PRECONDITIONER_TILE_SIZE = 8
+        const val PRECONDITIONER_SHIFT_FACTOR = 1e-7
+        const val EIGEN_RELATIVE_RESIDUAL_TOLERANCE = 2e-3
+        const val EIGEN_OPERATOR_SCALE_RESIDUAL_TOLERANCE = 1e-8
+        const val EIGEN_NEAR_ZERO_RELATIVE_OPERATOR_THRESHOLD = 1e-8
+        const val EIGEN_NEAR_ZERO_ABSOLUTE_RESIDUAL_TOLERANCE = 1e-9
+        const val SLQ_PROBES = 8
+        const val SLQ_COARSE = 48
+        const val SLQ_FINE = 72
+        const val CG_LIMIT = 120
+        const val CG_REL = 1e-7
+        const val CG_ABS = 1e-11
+        const val SEED = 20261205
+        val RANK_FACTORS = doubleArrayOf(1e-8, 1e-9, 1e-10, 1e-11)
+    }
+
+    private fun dot(a: DoubleArray, b: DoubleArray): Double {
+        require(a.size == b.size)
+        var sum = 0.0
+        for (i in a.indices) sum += a[i] * b[i]
+        return sum
+    }
+
+    private fun norm(a: DoubleArray) = sqrt(dot(a, a))
+    private fun axpy(y: DoubleArray, a: Double, x: DoubleArray) {
+        for (i in y.indices) y[i] += a * x[i]
+    }
+    private fun scale(x: DoubleArray, a: Double) = DoubleArray(x.size) { x[it] * a }
+
+    private data class MotionSetup(
+        val field: SrMotionField,
+        val phase: Double,
+        val dxPreview: FloatArray,
+        val dyPreview: FloatArray
+    )
+
+    private fun motionField(width: Int, height: Int, phase: Double): MotionSetup {
+        val columns = 17
+        val rows = 13
+        val sx = (width - 1f) / (columns - 1)
+        val sy = (height - 1f) / (rows - 1)
+        val dx = FloatArray(columns * rows)
+        val dy = FloatArray(columns * rows)
+        for (gy in 0 until rows) for (gx in 0 until columns) {
+            val px = gx * sx.toDouble()
+            val py = gy * sy.toDouble()
+            val i = gy * columns + gx
+            dx[i] = (kotlin.math.sin(2.0 * Math.PI * px / 8.0 + phase) *
+                kotlin.math.cos(2.0 * Math.PI * py / 12.0 + phase * 0.35)).toFloat()
+            dy[i] = (0.6 * kotlin.math.cos(2.0 * Math.PI * px / 10.0 + phase * 0.2) *
+                kotlin.math.sin(2.0 * Math.PI * py / 9.0 + phase)).toFloat()
+        }
+        val field = SrMotionField(
+            sourceWidth = width, sourceHeight = height,
+            previewWidth = width, previewHeight = height,
+            originX = 0f, originY = 0f,
+            spacingX = sx, spacingY = sy,
+            columns = columns, rows = rows,
+            dxPreview = dx, dyPreview = dy,
+            confidenceValues = FloatArray(columns * rows) { 1f }
+        )
+        return MotionSetup(field, phase, dx.copyOf(), dy.copyOf())
+    }
+
+    private fun sharedFields() = List(FRAMES) { motionField(LR_W, LR_H, it * 0.67) }
+
+    /** Clamped E and its exact E^T scatter-add. */
+    private class EdgeWarp(
+        private val h: Int, private val w: Int,
+        private val ys: DoubleArray, private val xs: DoubleArray
+    ) {
+        private fun clamp(i: Int, n: Int) = i.coerceIn(0, n - 1)
+        fun apply(input: DoubleArray): DoubleArray {
+            require(input.size == h * w)
+            val out = DoubleArray(h * w)
+            for (p in out.indices) {
+                val y0 = kotlin.math.floor(ys[p]).toInt()
+                val x0 = kotlin.math.floor(xs[p]).toInt()
+                val fy = ys[p] - y0
+                val fx = xs[p] - x0
+                val ya = clamp(y0, h); val yb = clamp(y0 + 1, h)
+                val xa = clamp(x0, w); val xb = clamp(x0 + 1, w)
+                out[p] = input[ya*w+xa]*(1-fy)*(1-fx) + input[ya*w+xb]*(1-fy)*fx +
+                    input[yb*w+xa]*fy*(1-fx) + input[yb*w+xb]*fy*fx
+            }
+            return out
+        }
+        fun adjoint(values: DoubleArray): DoubleArray {
+            require(values.size == h * w)
+            val out = DoubleArray(h * w)
+            for (p in values.indices) {
+                val y0 = kotlin.math.floor(ys[p]).toInt()
+                val x0 = kotlin.math.floor(xs[p]).toInt()
+                val fy = ys[p] - y0
+                val fx = xs[p] - x0
+                val ya = clamp(y0, h); val yb = clamp(y0 + 1, h)
+                val xa = clamp(x0, w); val xb = clamp(x0 + 1, w)
+                val v = values[p]
+                out[ya*w+xa] += v*(1-fy)*(1-fx)
+                out[ya*w+xb] += v*(1-fy)*fx
+                out[yb*w+xa] += v*fy*(1-fx)
+                out[yb*w+xb] += v*fy*fx
+            }
+            return out
+        }
+    }
+
+    private class Frame(
+        private val zero: FrameForwardOperator?,
+        private val edge: EdgeWarp?,
+        private val down: AreaDownsample2D,
+        val mask: DoubleArray
+    ) {
+        fun apply(x: DoubleArray): DoubleArray {
+            val raw = if (zero != null) zero.apply(x) else down.apply(requireNotNull(edge).apply(x))
+            return DoubleArray(raw.size) { raw[it] * mask[it] }
+        }
+        fun adjoint(y: DoubleArray): DoubleArray {
+            val masked = DoubleArray(y.size) { y[it] * mask[it] }
+            return if (zero != null) zero.adjoint(masked)
+                else requireNotNull(edge).adjoint(down.adjoint(masked))
+        }
+        fun maskObservation(y: DoubleArray) = DoubleArray(y.size) { y[it] * mask[it] }
+    }
+
+    private fun buildFrames(mode: Mode, fields: List<MotionSetup>): List<Frame> {
+        val down = AreaDownsample2D(HR_H, HR_W, SCALE)
+        return fields.map { setup ->
+            val grid = SrMotionWarpGrid.fromMotionField(setup.field, SCALE)
+            val mask = DoubleArray(LR_W * LR_H) { i ->
+                if (mode != Mode.C_INTERIOR) 1.0 else {
+                    val x = i % LR_W; val y = i / LR_W
+                    if (x in 1 until LR_W-1 && y in 1 until LR_H-1) 1.0 else 0.0
+                }
+            }
+            when (mode) {
+                Mode.A_ZERO, Mode.C_INTERIOR -> {
+                    val identity = SeparablePSF2D(HR_H, HR_W, doubleArrayOf(1.0), doubleArrayOf(1.0))
+                    Frame(FrameForwardOperator(grid.asBilinearWarp(), identity, down), null, down, mask)
+                }
+                Mode.B_CLAMPED -> Frame(null, EdgeWarp(HR_H, HR_W, grid.sourceY, grid.sourceX), down, mask)
+            }
+        }
+    }
+
+    private data class Evaluation(val objective: Double, val gradient: DoubleArray)
+
+    private inner class SystemModel(val mode: Mode, val frames: List<Frame>, raw: List<DoubleArray>) {
+        val observations = raw.mapIndexed { i, value -> frames[i].maskObservation(value) }
+        val measurements = frames.sumOf { it.mask.count { v -> v != 0.0 } }
+        fun normal(x: DoubleArray): DoubleArray {
+            val out = DoubleArray(N)
+            for (frame in frames) axpy(out, 1.0, frame.adjoint(frame.apply(x)))
+            return out
+        }
+        fun evaluate(x: DoubleArray): Evaluation {
+            var objective = 0.0
+            val gradient = DoubleArray(N)
+            for (i in frames.indices) {
+                val predicted = frames[i].apply(x)
+                val residual = DoubleArray(predicted.size) { predicted[it] - observations[i][it] }
+                for (v in residual) objective += 0.5 * v * v
+                axpy(gradient, 1.0, frames[i].adjoint(residual))
+            }
+            return Evaluation(objective, gradient)
+        }
+        fun parityError(i: Int, x: DoubleArray, y: DoubleArray): Double {
+            val lhs = dot(frames[i].apply(x), y)
+            val rhs = dot(x, frames[i].adjoint(y))
+            return abs(lhs-rhs) / max(1.0, max(abs(lhs), abs(rhs)))
+        }
+    }
+
+    private data class CgPoint(
+        val iteration: Int, val objective: Double, val normalizedObjective: Double,
+        val gradientNorm: Double, val normalizedGradientNorm: Double, val step: Double
+    )
+    private data class CgResult(val termination: String, val history: List<CgPoint>)
+
+    private fun runCg(model: SystemModel, initial: DoubleArray): CgResult {
+        var x = initial.copyOf()
+        var evaluation = model.evaluate(x)
+        var gradient = evaluation.gradient
+        val initialNorm = norm(gradient)
+        val target = max(CG_ABS, CG_REL * initialNorm)
+        val sqrtM = sqrt(model.measurements.toDouble())
+        val history = mutableListOf(CgPoint(0, evaluation.objective,
+            evaluation.objective/model.measurements, initialNorm, initialNorm/sqrtM, 0.0))
+        if (initialNorm <= target) return CgResult("CONVERGED", history)
+        val initialResidual = scale(gradient, -1.0)
+        var direction = initialResidual.copyOf()
+        var rr = dot(initialResidual, initialResidual)
+        var termination = "MAX_ITERATIONS"
+        for (it in 1..CG_LIMIT) {
+            val hd = model.normal(direction)
+            val curvature = dot(direction, hd)
+            if (!curvature.isFinite()) { termination = "NUMERICAL_BREAKDOWN"; break }
+            if (curvature <= 0.0) { termination = "NON_POSITIVE_CURVATURE"; break }
+            val alpha = rr / curvature
+            if (!alpha.isFinite() || alpha <= 0.0) { termination = "NUMERICAL_BREAKDOWN"; break }
+            val candidate = DoubleArray(N) { i -> x[i] + alpha * direction[i] }
+            val next = model.evaluate(candidate)
+            val allowance = 128.0 * Math.ulp(max(1.0, abs(evaluation.objective)))
+            if (next.objective > evaluation.objective + allowance) { termination = "OBJECTIVE_INCREASE"; break }
+            x = candidate
+            evaluation = next
+            gradient = next.gradient
+            val nextResidual = scale(gradient, -1.0)
+            val nextRr = dot(nextResidual, nextResidual)
+            if (!nextRr.isFinite()) { termination = "NUMERICAL_BREAKDOWN"; break }
+            val gnorm = sqrt(nextRr)
+            history += CgPoint(it, next.objective, next.objective/model.measurements,
+                gnorm, gnorm/sqrtM, alpha)
+            if (gnorm <= target) { termination = "CONVERGED"; break }
+            if (nextRr <= 0.0 || rr <= 0.0) { termination = "NUMERICAL_BREAKDOWN"; break }
+            val beta = nextRr / rr
+            if (!beta.isFinite() || beta < 0.0) { termination = "NUMERICAL_BREAKDOWN"; break }
+            direction = DoubleArray(N) { nextResidual[it] + beta * direction[it] }
+            rr = nextRr
+        }
+        return CgResult(termination, history)
+    }
+
+
+    private data class Eigen(val values: DoubleArray, val vectors: Array<DoubleArray>)
+
+    /** Implicit-shift QL eigensolver for symmetric tridiagonal Lanczos matrices. */
+    private fun tridiagonalEigen(diagonal: DoubleArray, off: DoubleArray): Eigen {
+        val n = diagonal.size
+        require(n > 0 && off.size == n-1)
+        val d = diagonal.copyOf()
+        val e = DoubleArray(n)
+        for (i in off.indices) e[i] = off[i]
+        val z = Array(n) { r -> DoubleArray(n) { c -> if (r==c) 1.0 else 0.0 } }
+        for (l in 0 until n) {
+            var iterations = 0
+            while (true) {
+                var m = l
+                while (m < n-1) {
+                    val scale = abs(d[m]) + abs(d[m+1])
+                    if (abs(e[m]) + scale == scale) break
+                    m++
+                }
+                if (m == l) break
+                check(iterations++ < 80) { "Tridiagonal QL failed at index $l" }
+                var g = (d[l+1]-d[l])/(2.0*e[l])
+                var r = hypot(g, 1.0)
+                g = d[m]-d[l]+e[l]/(g + if (g >= 0.0) r else -r)
+                var s = 1.0; var c = 1.0; var p = 0.0
+                for (i in m-1 downTo l) {
+                    val f = s*e[i]
+                    val b = c*e[i]
+                    if (abs(f)+abs(g) == 0.0) {
+                        c=1.0; s=0.0; e[i+1]=0.0
+                    } else if (abs(f) >= abs(g)) {
+                        c=g/f; r=hypot(c,1.0); e[i+1]=f*r; s=1.0/r; c*=s
+                    } else {
+                        s=f/g; r=hypot(s,1.0); e[i+1]=g*r; c=1.0/r; s*=c
+                    }
+                    g=d[i+1]-p
+                    r=(d[i]-g)*s+2.0*c*b
+                    p=s*r
+                    d[i+1]=g+p
+                    g=c*r-b
+                    for (row in 0 until n) {
+                        val zi=z[row][i]; val zj=z[row][i+1]
+                        z[row][i+1]=s*zi+c*zj
+                        z[row][i]=c*zi-s*zj
+                    }
+                }
+                d[l]-=p; e[l]=g; e[m]=0.0
+            }
+        }
+        val order=(0 until n).sortedBy { d[it] }
+        return Eigen(DoubleArray(n){d[order[it]]},
+            Array(n){r->DoubleArray(n){c->z[r][order[c]]}})
+    }
+
+    /** Cyclic Jacobi is used only on small Rayleigh-Ritz and k-by-k matrices. */
+    private fun symmetricEigen(input: Array<DoubleArray>): Eigen {
+        val n=input.size
+        val a=Array(n){input[it].copyOf()}
+        val v=Array(n){r->DoubleArray(n){c->if(r==c)1.0 else 0.0}}
+        for (sweep in 0 until 100) {
+            var largest=0.0; var scale=1.0
+            for (i in 0 until n) { scale=max(scale,abs(a[i][i])); for(j in i+1 until n) largest=max(largest,abs(a[i][j])) }
+            if (largest <= 2e-14*scale) break
+            val threshold=2e-14*scale
+            for(p in 0 until n-1) for(q in p+1 until n) {
+                val apq=a[p][q]
+                if(abs(apq)<=threshold) continue
+                val tau=(a[q][q]-a[p][p])/(2.0*apq)
+                val t=if(tau>=0.0) 1.0/(tau+hypot(tau,1.0)) else -1.0/(-tau+hypot(tau,1.0))
+                val c=1.0/hypot(1.0,t); val s=t*c
+                val app=a[p][p]; val aqq=a[q][q]
+                a[p][p]=app-t*apq; a[q][q]=aqq+t*apq; a[p][q]=0.0; a[q][p]=0.0
+                for(k in 0 until n) if(k!=p && k!=q) {
+                    val kp=a[k][p]; val kq=a[k][q]
+                    a[k][p]=c*kp-s*kq; a[p][k]=a[k][p]
+                    a[k][q]=s*kp+c*kq; a[q][k]=a[k][q]
+                }
+                for(k in 0 until n) { val kp=v[k][p]; val kq=v[k][q]; v[k][p]=c*kp-s*kq; v[k][q]=s*kp+c*kq }
+            }
+        }
+        val order=(0 until n).sortedBy { a[it][it] }
+        return Eigen(DoubleArray(n){a[order[it]][order[it]]},Array(n){r->DoubleArray(n){c->v[r][order[c]]}})
+    }
+
+    private data class Lanczos(
+        val basis: List<DoubleArray>, val diagonal: DoubleArray,
+        val off: DoubleArray, val terminalBeta: Double
+    )
+
+    /** Multi-pass full re-orthogonalized matrix-free Lanczos. */
+    private fun lanczos(op: (DoubleArray)->DoubleArray, initial: DoubleArray, steps: Int): Lanczos {
+        var q=scale(initial,1.0/norm(initial))
+        var previous=DoubleArray(q.size)
+        var previousBeta=0.0
+        val basis=ArrayList<DoubleArray>(steps)
+        val diagonal=ArrayList<Double>(steps)
+        val off=ArrayList<Double>(steps-1)
+        var terminal=0.0
+        for(step in 0 until steps) {
+            basis.add(q.copyOf())
+            val w=op(q)
+            if(step>0) axpy(w,-previousBeta,previous)
+            val alpha=dot(q,w)
+            axpy(w,-alpha,q)
+            repeat(2) { for (v in basis) axpy(w,-dot(v,w),v) }
+            val beta=norm(w)
+            diagonal.add(alpha)
+            terminal=beta
+            if(step==steps-1 || beta<=1e-14) break
+            off.add(beta)
+            previous=q
+            q=scale(w,1.0/beta)
+            previousBeta=beta
+        }
+        return Lanczos(basis,diagonal.toDoubleArray(),off.toDoubleArray(),terminal)
+    }
+
+    private data class MeasurementRow(
+        val outputIndex: Int,
+        val indices: IntArray,
+        val weights: DoubleArray
+    )
+
+    private data class EigenBasisVector(
+        val vector: DoubleArray,
+        val normal: DoubleArray
+    )
+
+    private data class RitzBlock(
+        val values: DoubleArray,
+        val basis: List<EigenBasisVector>,
+        /** Row = search-space vector; column = Ritz pair. */
+        val coefficients: Array<DoubleArray>
+    )
+
+    private data class Weak(
+        val values: DoubleArray,
+        val residuals: DoubleArray,
+        val relativeResiduals: DoubleArray,
+        val operatorScaledResiduals: DoubleArray,
+        val vectors: Array<DoubleArray>,
+        val lowerGap: Double,
+        val upperGap: Double,
+        val iterations: Int,
+        val termination: String,
+        val ritzResidualCriteriaMetKPlusOne: Boolean,
+        val nonzeroEigenvalueRelativeResidualsMetKPlusOne: Boolean,
+        val nearZeroRitzPairCount: Int,
+        val targetSubspaceResidualFrobenius: Double,
+        val targetSubspaceGapLowerBound: Double,
+        val targetSubspaceResidualToGapRatio: Double,
+        val targetSubspaceSeparated: Boolean,
+        val preconditionerShift: Double,
+        val blockSize: Int,
+        val tileSize: Int,
+        val rowParityMaximumError: Double
+    )
+
+    /**
+     * Block-Jacobi approximation to H=A^T A. Each local block is the exact
+     * principal block of H for an 8x8 HR tile, assembled from the same
+     * measurement stencils used by the forward operator. A positive shift is
+     * used only in this preconditioner; the Rayleigh-Ritz operator remains H.
+     */
+    private class BlockTilePreconditioner(
+        private val width: Int,
+        private val height: Int,
+        private val tileSize: Int,
+        private val lowerFactors: Array<DoubleArray>,
+        val shift: Double
+    ) {
+        private val tilesX = width / tileSize
+        private val tilesY = height / tileSize
+        private val blockElements = tileSize * tileSize
+        private val blockSquares = blockElements * blockElements
+
+        fun apply(input: DoubleArray): DoubleArray {
+            require(input.size == width * height)
+            val output = DoubleArray(input.size)
+            val forward = DoubleArray(blockElements)
+            val solved = DoubleArray(blockElements)
+
+            for (tileY in 0 until tilesY) {
+                for (tileX in 0 until tilesX) {
+                    val tileIndex = tileY * tilesX + tileX
+                    val lower = lowerFactors[tileIndex]
+                    for (i in 0 until blockElements) {
+                        val localY = i / tileSize
+                        val localX = i % tileSize
+                        val globalIndex = (tileY * tileSize + localY) * width +
+                            tileX * tileSize + localX
+                        var value = input[globalIndex]
+                        val rowOffset = i * blockElements
+                        for (j in 0 until i) value -= lower[rowOffset + j] * forward[j]
+                        forward[i] = value / lower[rowOffset + i]
+                    }
+
+                    for (i in blockElements - 1 downTo 0) {
+                        var value = forward[i]
+                        for (j in i + 1 until blockElements) {
+                            value -= lower[j * blockElements + i] * solved[j]
+                        }
+                        solved[i] = value / lower[i * blockElements + i]
+                    }
+
+                    for (i in 0 until blockElements) {
+                        val localY = i / tileSize
+                        val localX = i % tileSize
+                        val globalIndex = (tileY * tileSize + localY) * width +
+                            tileX * tileSize + localX
+                        output[globalIndex] = solved[i]
+                    }
+                }
+            }
+            return output
+        }
+    }
+
+    /**
+     * Reconstruct the exact sparse rows of A from the repository's backward
+     * warp coordinates and area-integration stencil. This is used only to
+     * assemble the block preconditioner, never as a replacement forward model.
+     */
+    private fun measurementRows(
+        mode: Mode,
+        fields: List<MotionSetup>
+    ): List<List<MeasurementRow>> {
+        val result = ArrayList<List<MeasurementRow>>(fields.size)
+        val areaWeight = 1.0 / (SCALE.toDouble() * SCALE.toDouble())
+
+        for (setup in fields) {
+            val grid = SrMotionWarpGrid.fromMotionField(setup.field, SCALE)
+            val frameRows = ArrayList<MeasurementRow>(LR_W * LR_H)
+            for (lowY in 0 until LR_H) {
+                for (lowX in 0 until LR_W) {
+                    if (mode == Mode.C_INTERIOR &&
+                        (lowX == 0 || lowX == LR_W - 1 || lowY == 0 || lowY == LR_H - 1)
+                    ) continue
+
+                    val accumulated = LinkedHashMap<Int, Double>()
+                    for (subY in 0 until SCALE) {
+                        for (subX in 0 until SCALE) {
+                            val highY = lowY * SCALE + subY
+                            val highX = lowX * SCALE + subX
+                            val outputIndex = highY * HR_W + highX
+                            val sourceX = grid.sourceX[outputIndex]
+                            val sourceY = grid.sourceY[outputIndex]
+                            val x0 = kotlin.math.floor(sourceX).toInt()
+                            val y0 = kotlin.math.floor(sourceY).toInt()
+                            val fx = sourceX - x0.toDouble()
+                            val fy = sourceY - y0.toDouble()
+
+                            for (tapY in 0..1) {
+                                val rawY = y0 + tapY
+                                val wy = if (tapY == 0) 1.0 - fy else fy
+                                for (tapX in 0..1) {
+                                    val rawX = x0 + tapX
+                                    val wx = if (tapX == 0) 1.0 - fx else fx
+                                    val sourceIndex = if (mode == Mode.B_CLAMPED) {
+                                        rawY.coerceIn(0, HR_H - 1) * HR_W +
+                                            rawX.coerceIn(0, HR_W - 1)
+                                    } else {
+                                        if (rawY !in 0 until HR_H || rawX !in 0 until HR_W) {
+                                            continue
+                                        }
+                                        rawY * HR_W + rawX
+                                    }
+                                    val weight = areaWeight * wy * wx
+                                    accumulated[sourceIndex] =
+                                        (accumulated[sourceIndex] ?: 0.0) + weight
+                                }
+                            }
+                        }
+                    }
+
+                    val nonzero = accumulated.entries.filter { it.value != 0.0 }
+                    frameRows += MeasurementRow(
+                        outputIndex = lowY * LR_W + lowX,
+                        indices = IntArray(nonzero.size) { nonzero[it].key },
+                        weights = DoubleArray(nonzero.size) { nonzero[it].value }
+                    )
+                }
+            }
+            result += frameRows
+        }
+        return result
+    }
+
+    private fun buildBlockPreconditioner(
+        model: SystemModel,
+        fields: List<MotionSetup>,
+        lambdaMaxEstimate: Double,
+        probe: DoubleArray
+    ): Pair<BlockTilePreconditioner, Double> {
+        val rowsByFrame = measurementRows(model.mode, fields)
+        assertEquals(model.measurements, rowsByFrame.sumOf { it.size })
+
+        // Prove that the row stencils used for preconditioning reproduce the
+        // actual repository forward operators on a deterministic probe.
+        var maximumRowError = 0.0
+        for (frameIndex in model.frames.indices) {
+            val predicted = model.frames[frameIndex].apply(probe)
+            for (row in rowsByFrame[frameIndex]) {
+                var reconstructed = 0.0
+                for (i in row.indices.indices) {
+                    reconstructed += row.weights[i] * probe[row.indices[i]]
+                }
+                maximumRowError = max(maximumRowError, abs(reconstructed - predicted[row.outputIndex]))
+            }
+        }
+        assertTrue("Sparse row / forward operator parity error=$maximumRowError",
+            maximumRowError < 5e-11)
+
+        val tileSize = PRECONDITIONER_TILE_SIZE
+        require(HR_W % tileSize == 0 && HR_H % tileSize == 0)
+        val tilesX = HR_W / tileSize
+        val tilesY = HR_H / tileSize
+        val tileCount = tilesX * tilesY
+        val tileElements = tileSize * tileSize
+        val tileMatrices = Array(tileCount) { DoubleArray(tileElements * tileElements) }
+
+        for (frameRows in rowsByFrame) {
+            for (row in frameRows) {
+                for (i in row.indices.indices) {
+                    val columnI = row.indices[i]
+                    val yI = columnI / HR_W
+                    val xI = columnI % HR_W
+                    val tileI = (yI / tileSize) * tilesX + xI / tileSize
+                    val localI = (yI % tileSize) * tileSize + xI % tileSize
+                    val rowOffset = localI * tileElements
+                    val weightI = row.weights[i]
+                    val matrix = tileMatrices[tileI]
+
+                    for (j in row.indices.indices) {
+                        val columnJ = row.indices[j]
+                        val yJ = columnJ / HR_W
+                        val xJ = columnJ % HR_W
+                        val tileJ = (yJ / tileSize) * tilesX + xJ / tileSize
+                        if (tileJ != tileI) continue
+                        val localJ = (yJ % tileSize) * tileSize + xJ % tileSize
+                        matrix[rowOffset + localJ] += weightI * row.weights[j]
+                    }
+                }
+            }
+        }
+
+        val shift = max(1e-12, lambdaMaxEstimate * PRECONDITIONER_SHIFT_FACTOR)
+        val lowerFactors = Array(tileCount) { tileIndex ->
+            val matrix = tileMatrices[tileIndex]
+            val lower = DoubleArray(tileElements * tileElements)
+            for (i in 0 until tileElements) {
+                matrix[i * tileElements + i] += shift
+                for (j in 0..i) {
+                    var value = matrix[i * tileElements + j]
+                    for (k in 0 until j) {
+                        value -= lower[i * tileElements + k] * lower[j * tileElements + k]
+                    }
+                    if (i == j) {
+                        check(value.isFinite() && value > 0.0) {
+                            "Block-Jacobi Cholesky failed at tile=$tileIndex, pivot=$i, value=$value"
+                        }
+                        lower[i * tileElements + i] = sqrt(value)
+                    } else {
+                        lower[i * tileElements + j] = value / lower[j * tileElements + j]
+                    }
+                }
+            }
+            lower
+        }
+        return BlockTilePreconditioner(HR_W, HR_H, tileSize, lowerFactors, shift) to maximumRowError
+    }
+
+    private fun orthonormalizeVector(
+        raw: DoubleArray,
+        against: List<EigenBasisVector>
+    ): DoubleArray? {
+        val vector = raw.copyOf()
+        val originalNorm = norm(vector)
+        if (!originalNorm.isFinite() || originalNorm <= 1e-30) return null
+        repeat(2) {
+            for (basis in against) axpy(vector, -dot(basis.vector, vector), basis.vector)
+        }
+        val length = norm(vector)
+        if (!length.isFinite() || length <= max(1e-14, originalNorm * 1e-10)) return null
+        for (i in vector.indices) vector[i] /= length
+        return vector
+    }
+
+    private fun orthonormalizePair(
+        rawVector: DoubleArray,
+        rawNormal: DoubleArray,
+        against: List<EigenBasisVector>
+    ): EigenBasisVector? {
+        val vector = rawVector.copyOf()
+        val normal = rawNormal.copyOf()
+        val originalNorm = norm(vector)
+        if (!originalNorm.isFinite() || originalNorm <= 1e-30) return null
+        repeat(2) {
+            for (basis in against) {
+                val coefficient = dot(basis.vector, vector)
+                axpy(vector, -coefficient, basis.vector)
+                axpy(normal, -coefficient, basis.normal)
+            }
+        }
+        val length = norm(vector)
+        if (!length.isFinite() || length <= max(1e-14, originalNorm * 1e-10)) return null
+        for (i in vector.indices) {
+            vector[i] /= length
+            normal[i] /= length
+        }
+        return EigenBasisVector(vector, normal)
+    }
+
+    private fun rayleighRitz(
+        searchBasis: List<EigenBasisVector>,
+        requestedCount: Int
+    ): RitzBlock {
+        require(searchBasis.size >= requestedCount)
+        val dimension = searchBasis.size
+        val projected = Array(dimension) { row ->
+            DoubleArray(dimension) { column ->
+                0.5 * (
+                    dot(searchBasis[row].vector, searchBasis[column].normal) +
+                        dot(searchBasis[column].vector, searchBasis[row].normal)
+                    )
+            }
+        }
+        val eigen = symmetricEigen(projected)
+        val resultBasis = ArrayList<EigenBasisVector>(requestedCount)
+        val values = DoubleArray(requestedCount)
+        for (column in 0 until requestedCount) {
+            val vector = DoubleArray(N)
+            val normal = DoubleArray(N)
+            for (row in searchBasis.indices) {
+                val coefficient = eigen.vectors[row][column]
+                axpy(vector, coefficient, searchBasis[row].vector)
+                axpy(normal, coefficient, searchBasis[row].normal)
+            }
+            val length = norm(vector)
+            check(length.isFinite() && length > 1e-20)
+            for (i in vector.indices) {
+                vector[i] /= length
+                normal[i] /= length
+            }
+            values[column] = eigen.values[column]
+            resultBasis += EigenBasisVector(vector, normal)
+        }
+        return RitzBlock(values, resultBasis, eigen.vectors)
+    }
+
+    private fun eigenResidual(basis: EigenBasisVector, value: Double): Double {
+        return norm(DoubleArray(N) { i -> basis.normal[i] - value * basis.vector[i] })
+    }
+
+    /** Block locally-optimal preconditioned conjugate-gradient eigensolver (LOBPCG). */
+    private fun blockLobpcgWeakSubspace(
+        model: SystemModel,
+        fields: List<MotionSetup>,
+        lambdaMaxEstimate: Double,
+        lockedVectors: Array<DoubleArray> = emptyArray(),
+        seedSalt: Int = 0
+    ): Weak {
+        val operator: (DoubleArray) -> DoubleArray = { input ->
+            if (lockedVectors.isEmpty()) model.normal(input)
+            else projectOut(model.normal(projectOut(input, lockedVectors)), lockedVectors)
+        }
+        val lockedBasis = lockedVectors.map { EigenBasisVector(it, operator(it)) }
+        val probeRandom = Random(SEED + 7000 + model.mode.ordinal + seedSalt)
+        val probe = DoubleArray(N) { probeRandom.nextDouble(-1.0, 1.0) }
+        val (preconditioner, rowParityError) =
+            buildBlockPreconditioner(model, fields, lambdaMaxEstimate, probe)
+
+        val random = Random(SEED + 4000 + model.mode.ordinal + seedSalt)
+        val initialVectors = ArrayList<DoubleArray>(EIGEN_BLOCK_SIZE)
+        while (initialVectors.size < EIGEN_BLOCK_SIZE) {
+            val raw = DoubleArray(N) { random.nextDouble(-1.0, 1.0) }
+            val normalized = orthonormalizeVector(
+                raw,
+                lockedBasis + initialVectors.map { EigenBasisVector(it, DoubleArray(N)) }
+            )
+            if (normalized != null) initialVectors += normalized
+        }
+
+        var current = rayleighRitz(
+            initialVectors.map { EigenBasisVector(it, operator(it)) },
+            EIGEN_BLOCK_SIZE
+        )
+        var previousDirections = emptyList<EigenBasisVector>()
+        var iterations = 0
+        var termination = "MAX_ITERATIONS"
+
+        fun targetPairsConverged(block: RitzBlock): Boolean {
+            for (index in 0..K) {
+                val residual = eigenResidual(block.basis[index], block.values[index])
+                val value = abs(block.values[index])
+                val operatorScaledResidual = residual / max(1e-30, lambdaMaxEstimate)
+                val nearZero = value <= lambdaMaxEstimate * EIGEN_NEAR_ZERO_RELATIVE_OPERATOR_THRESHOLD
+                if (!residual.isFinite() ||
+                    operatorScaledResidual > EIGEN_OPERATOR_SCALE_RESIDUAL_TOLERANCE
+                ) return false
+                if (nearZero && residual > EIGEN_NEAR_ZERO_ABSOLUTE_RESIDUAL_TOLERANCE) {
+                    return false
+                }
+                if (!nearZero && residual / max(1e-30, value) > EIGEN_RELATIVE_RESIDUAL_TOLERANCE) {
+                    return false
+                }
+            }
+            return true
+        }
+
+        for (iteration in 1..EIGEN_MAX_ITERATIONS) {
+            if (targetPairsConverged(current)) {
+                termination = "OPERATOR_SCALE_RESIDUAL_TARGET_MET_K_PLUS_ONE"
+                iterations = iteration - 1
+                break
+            }
+
+            val correctionDirections = ArrayList<EigenBasisVector>(EIGEN_BLOCK_SIZE)
+            val againstCorrections = lockedBasis + current.basis + previousDirections
+            for (column in current.basis.indices) {
+                val residual = DoubleArray(N) {
+                    current.basis[column].normal[it] -
+                        current.values[column] * current.basis[column].vector[it]
+                }
+                val preconditioned = preconditioner.apply(residual)
+                val normalized = orthonormalizeVector(preconditioned, againstCorrections + correctionDirections)
+                    ?: continue
+                correctionDirections += EigenBasisVector(normalized, operator(normalized))
+            }
+
+            if (correctionDirections.isEmpty()) {
+                termination = "PRECONDITIONED_RESIDUAL_BREAKDOWN"
+                iterations = iteration - 1
+                break
+            }
+
+            val searchBasis = current.basis + correctionDirections + previousDirections
+            val next = rayleighRitz(searchBasis, EIGEN_BLOCK_SIZE)
+
+            val nextDirections = ArrayList<EigenBasisVector>(EIGEN_BLOCK_SIZE)
+            for (column in 0 until EIGEN_BLOCK_SIZE) {
+                val vector = DoubleArray(N)
+                val normal = DoubleArray(N)
+                val correctionStart = current.basis.size
+                for (i in correctionDirections.indices) {
+                    val coefficient = next.coefficients[correctionStart + i][column]
+                    axpy(vector, coefficient, correctionDirections[i].vector)
+                    axpy(normal, coefficient, correctionDirections[i].normal)
+                }
+                val previousStart = correctionStart + correctionDirections.size
+                for (i in previousDirections.indices) {
+                    val coefficient = next.coefficients[previousStart + i][column]
+                    axpy(vector, coefficient, previousDirections[i].vector)
+                    axpy(normal, coefficient, previousDirections[i].normal)
+                }
+                val normalized = orthonormalizePair(vector, normal, lockedBasis + next.basis + nextDirections)
+                    ?: continue
+                nextDirections += normalized
+            }
+
+            current = next
+            previousDirections = nextDirections
+            iterations = iteration
+        }
+
+        if (targetPairsConverged(current)) termination = "CONVERGED_K_PLUS_ONE"
+        val values = DoubleArray(K + 1) { current.values[it] }
+        val residuals = DoubleArray(K + 1) { eigenResidual(current.basis[it], values[it]) }
+        val relativeResiduals = DoubleArray(K + 1) {
+            residuals[it] / max(1e-30, abs(values[it]))
+        }
+        val operatorScaledResiduals = DoubleArray(K + 1) {
+            residuals[it] / max(1e-30, lambdaMaxEstimate)
+        }
+        val vectors = Array(K + 1) { current.basis[it].vector }
+        val nearZeroLimit = lambdaMaxEstimate * EIGEN_NEAR_ZERO_RELATIVE_OPERATOR_THRESHOLD
+        val nearZeroRitzPairCount = (0..K).count { abs(values[it]) <= nearZeroLimit }
+        val ritzResidualCriteriaMet = (0..K).all { index ->
+            operatorScaledResiduals[index] <= EIGEN_OPERATOR_SCALE_RESIDUAL_TOLERANCE &&
+                if (abs(values[index]) <= nearZeroLimit) {
+                    residuals[index] <= EIGEN_NEAR_ZERO_ABSOLUTE_RESIDUAL_TOLERANCE
+                } else {
+                    relativeResiduals[index] <= EIGEN_RELATIVE_RESIDUAL_TOLERANCE
+                }
+        }
+        val nonzeroEigenvalueRelativeResidualsMet = (0..K).all { index ->
+            abs(values[index]) <= nearZeroLimit ||
+                relativeResiduals[index] <= EIGEN_RELATIVE_RESIDUAL_TOLERANCE
+        }
+        val targetSubspaceResidualFrobenius = sqrt((0 until K).sumOf { residuals[it] * residuals[it] })
+        val targetSubspaceGapLowerBound =
+            values[K] - residuals[K] - values[K - 1] - residuals[K - 1]
+        val targetSubspaceResidualToGapRatio =
+            if (targetSubspaceGapLowerBound > 0.0) targetSubspaceResidualFrobenius / targetSubspaceGapLowerBound
+            else Double.POSITIVE_INFINITY
+        val targetSubspaceSeparated = targetSubspaceGapLowerBound > 0.0 &&
+            targetSubspaceResidualFrobenius < targetSubspaceGapLowerBound
+        return Weak(
+            values = values,
+            residuals = residuals,
+            relativeResiduals = relativeResiduals,
+            operatorScaledResiduals = operatorScaledResiduals,
+            vectors = vectors,
+            lowerGap = values[K - 1] - values[K - 2],
+            upperGap = values[K] - values[K - 1],
+            iterations = iterations,
+            termination = termination,
+            ritzResidualCriteriaMetKPlusOne = ritzResidualCriteriaMet,
+            nonzeroEigenvalueRelativeResidualsMetKPlusOne = nonzeroEigenvalueRelativeResidualsMet,
+            nearZeroRitzPairCount = nearZeroRitzPairCount,
+            targetSubspaceResidualFrobenius = targetSubspaceResidualFrobenius,
+            targetSubspaceGapLowerBound = targetSubspaceGapLowerBound,
+            targetSubspaceResidualToGapRatio = targetSubspaceResidualToGapRatio,
+            targetSubspaceSeparated = targetSubspaceSeparated,
+            preconditionerShift = preconditioner.shift,
+            blockSize = EIGEN_BLOCK_SIZE,
+            tileSize = PRECONDITIONER_TILE_SIZE,
+            rowParityMaximumError = rowParityError
+        )
+    }
+
+    private data class Node(val value: Double,val weight: Double,val residual: Double)
+    private fun nodes(run: Lanczos, normSquared: Double): List<Node> {
+        val eig=tridiagonalEigen(run.diagonal,run.off)
+        val last=run.diagonal.size-1
+        return eig.values.indices.map{i->Node(eig.values[i],normSquared*eig.vectors[0][i]*eig.vectors[0][i],run.terminalBeta*abs(eig.vectors[last][i]))}
+    }
+    private data class Probe(val coarse: List<Node>,val fine: List<Node>)
+    private data class RitzInterval(
+        val probeIndex: Int,
+        val ritzIndex: Int,
+        val lower: Double,
+        val upper: Double
+    )
+    private data class RankLine(
+        val factor: Double,val threshold: Double,val below: Double,val ci95: Double,
+        val effectiveRank: Double,val delta: Double,val straddling: Int,
+        val unresolvedIntervals: List<RitzInterval>,
+        val envelopeLow: Double,val envelopeHigh: Double,val status: String
+    )
+    private data class RankResult(val lambdaMax: Double,val lines: List<RankLine>)
+
+    /** SLQ broadens spectral coverage; counts remain estimates, never rank certificates. */
+    private fun rankSweep(model: SystemModel): RankResult {
+        val probes=(0 until SLQ_PROBES).map { index->
+            val random=Random(SEED+3000+index)
+            val start=DoubleArray(N){if(random.nextBoolean())1.0 else -1.0}
+            val n2=dot(start,start)
+            Probe(nodes(lanczos(model::normal,start,SLQ_COARSE),n2),nodes(lanczos(model::normal,start,SLQ_FINE),n2))
+        }
+        val lambdaMax=probes.maxOf{it.fine.maxOf{node->node.value+node.residual}}
+        val lines=RANK_FACTORS.map{factor->
+            val threshold=lambdaMax*factor
+            val coarse=probes.map{p->p.coarse.filter{it.value<=threshold}.sumOf{it.weight}}
+            val fine=probes.map{p->p.fine.filter{it.value<=threshold}.sumOf{it.weight}}
+            val mean=fine.average()
+            val variance=fine.sumOf{(it-mean)*(it-mean)}/max(1,fine.size-1).toDouble()
+            val ci=2.365*sqrt(variance/fine.size)
+            val delta=abs(coarse.average()-mean)
+            val crossing=mutableListOf<RitzInterval>()
+            for (probeIndex in probes.indices) {
+                for ((ritzIndex,node) in probes[probeIndex].fine.withIndex()) {
+                    val lower=node.value-node.residual
+                    val upper=node.value+node.residual
+                    if (lower<=threshold && upper>=threshold) {
+                        crossing += RitzInterval(probeIndex,ritzIndex,max(0.0,lower),upper)
+                    }
+                }
+            }
+            val nearest=probes.map{p->p.fine.minBy{abs(it.value-threshold)}}
+            val low=max(0.0,nearest.minOf{it.value-it.residual})
+            val high=nearest.maxOf{it.value+it.residual}
+            val unresolved=crossing.isNotEmpty() || delta>max(1.0,ci)
+            RankLine(factor,threshold,mean,ci,N.toDouble()-mean,delta,crossing.size,crossing,low,high,
+                if(unresolved)"UNRESOLVED" else "STOCHASTIC_ESTIMATE_ONLY")
+        }
+        return RankResult(lambdaMax,lines)
+    }
+
+
+    private data class DeflatedCandidate(
+        val eigenvalue: Double,
+        val residual: Double,
+        val operatorScaledResidual: Double,
+        val independenceFraction: Double,
+        val status: String
+    )
+    private data class DeflatedThresholdLine(
+        val factor: Double,
+        val threshold: Double,
+        val estimatedAdditionalEigenvaluesBelow: Double,
+        val confidence95HalfWidth: Double,
+        val straddlingIntervals: Int,
+        val status: String
+    )
+    private data class DeflatedNullspace(
+        val lockedModeCount: Int,
+        val lockedConfirmedLowerBound: Int,
+        val additionalConfirmedCount: Int,
+        val additionalBorderlineCount: Int,
+        val candidateCountLowerBound: Int,
+        val observedCandidateCountUpperBound: Int,
+        val globalNullityUpperBoundCertified: Boolean,
+        val k8BoundaryInsideLockedNearZeroCluster: Boolean,
+        val maxLockedDiagonalError: Double,
+        val maxLockedOffDiagonal: Double,
+        val lockedGramMinimumEigenvalue: Double,
+        val lockedGramMaximumEigenvalue: Double,
+        val lockedSubspaceResidualFrobenius: Double,
+        val projectionIdempotenceRelativeError: Double,
+        val projectedSymmetryRelativeError: Double,
+        val projectedPsdRayleigh: Double,
+        val maxDeflatedBasisLeakage: Double,
+        val minimumAdditionalRitzValue: Double,
+        val minimumAdditionalRitzResidual: Double,
+        val deflatedLanczosProbes: Int,
+        val deflatedLanczosSteps: Int,
+        val deflatedLobpcg: Weak,
+        val deflatedLobpcgLambdaMax: Double,
+        val deflatedLobpcgConfirmedCount: Int,
+        val deflatedLobpcgBorderlineCount: Int,
+        val deflatedLobpcgMaximumLockedLeakage: Double,
+        val deflatedComplementGramMaximumOffDiagonal: Double,
+        val deflatedComplementGramMaximumDiagonalError: Double,
+        val deflatedLobpcgFullHChecks: List<DeflatedCandidate>,
+        val cumulativeLockedModeCount: Int,
+        val cumulativeLockedGramMaximumOffDiagonal: Double,
+        val cumulativeLockedGramMaximumDiagonalError: Double,
+        val cumulativeLockedSubspaceResidualFrobenius: Double,
+        val secondDeflatedLobpcg: Weak,
+        val secondDeflatedLobpcgLambdaMax: Double,
+        val secondDeflatedLobpcgConfirmedCount: Int,
+        val secondDeflatedLobpcgBorderlineCount: Int,
+        val secondDeflatedLobpcgMaximumLockedLeakage: Double,
+        val secondComplementGramMaximumOffDiagonal: Double,
+        val secondComplementGramMaximumDiagonalError: Double,
+        val secondDeflatedLobpcgFullHChecks: List<DeflatedCandidate>,
+        val secondDeflatedSlqProbes: Int,
+        val secondDeflatedSlqSteps: Int,
+        val secondDeflatedSlqMaximumLockedLeakage: Double,
+        val secondDeflatedSlqThresholds: List<DeflatedThresholdLine>,
+        val thirdCumulativeLockedModeCount: Int,
+        val thirdCumulativeLockedGramMaximumOffDiagonal: Double,
+        val thirdCumulativeLockedGramMaximumDiagonalError: Double,
+        val thirdCumulativeLockedSubspaceResidualFrobenius: Double,
+        val thirdDeflatedLobpcg: Weak,
+        val thirdDeflatedLobpcgLambdaMax: Double,
+        val thirdDeflatedLobpcgConfirmedCount: Int,
+        val thirdDeflatedLobpcgBorderlineCount: Int,
+        val thirdDeflatedLobpcgMaximumLockedLeakage: Double,
+        val thirdComplementGramMaximumOffDiagonal: Double,
+        val thirdComplementGramMaximumDiagonalError: Double,
+        val thirdDeflatedLobpcgFullHChecks: List<DeflatedCandidate>,
+        val fourthCumulativeLockedModeCount: Int,
+        val fourthCumulativeLockedGramMaximumOffDiagonal: Double,
+        val fourthCumulativeLockedGramMaximumDiagonalError: Double,
+        val fourthCumulativeLockedSubspaceResidualFrobenius: Double,
+        val fourthDeflatedLobpcg: Weak,
+        val fourthDeflatedLobpcgLambdaMax: Double,
+        val fourthDeflatedLobpcgConfirmedCount: Int,
+        val fourthDeflatedLobpcgBorderlineCount: Int,
+        val fourthDeflatedLobpcgMaximumLockedLeakage: Double,
+        val fourthComplementGramMaximumOffDiagonal: Double,
+        val fourthComplementGramMaximumDiagonalError: Double,
+        val fourthDeflatedLobpcgFullHChecks: List<DeflatedCandidate>,
+        val fifthCumulativeLockedModeCount: Int,
+        val fifthCumulativeLockedGramMaximumOffDiagonal: Double,
+        val fifthCumulativeLockedGramMaximumDiagonalError: Double,
+        val fifthCumulativeLockedSubspaceResidualFrobenius: Double,
+        val fifthDeflatedLobpcg: Weak,
+        val fifthDeflatedLobpcgLambdaMax: Double,
+        val fifthDeflatedLobpcgConfirmedCount: Int,
+        val fifthDeflatedLobpcgBorderlineCount: Int,
+        val fifthDeflatedLobpcgMaximumLockedLeakage: Double,
+        val fifthComplementGramMaximumOffDiagonal: Double,
+        val fifthComplementGramMaximumDiagonalError: Double,
+        val fifthDeflatedLobpcgFullHChecks: List<DeflatedCandidate>,
+        val fourthDeflatedSlqProbes: Int,
+        val fourthDeflatedSlqSteps: Int,
+        val fourthDeflatedSlqMaximumLockedLeakage: Double,
+        val fourthDeflatedSlqThresholds: List<DeflatedThresholdLine>,
+        val thirdDeflatedSlqProbes: Int,
+        val thirdDeflatedSlqSteps: Int,
+        val thirdDeflatedSlqMaximumLockedLeakage: Double,
+        val thirdDeflatedSlqThresholds: List<DeflatedThresholdLine>,
+        val additionalCandidates: List<DeflatedCandidate>,
+        val slqThresholds: List<DeflatedThresholdLine>
+    )
+
+
+    /** Orthogonal projector onto the complement of the locked Ritz vectors. */
+    private fun projectOut(input: DoubleArray, locked: Array<DoubleArray>): DoubleArray {
+        val projected = input.copyOf()
+        repeat(3) {
+            for (vector in locked) axpy(projected, -dot(vector, projected), vector)
+        }
+        return projected
+    }
+
+    /**
+     * C-only complement-space diagnostic. It locks all nine computed near-zero
+     * Ritz vectors, applies P H P matrix-free, and uses independent Lanczos
+     * probes to search for additional low modes. Candidate-count bounds are
+     * explicitly observational; this routine cannot certify global nullity.
+     */
+    private fun deflatedNullspaceDiagnostic(
+        model: SystemModel,
+        fields: List<MotionSetup>,
+        locked: Array<DoubleArray>,
+        lockedValues: DoubleArray,
+        lockedResiduals: DoubleArray,
+        lambdaMaxEstimate: Double
+    ): DeflatedNullspace {
+        require(model.mode == Mode.C_INTERIOR)
+        require(locked.size == K + 1 && lockedValues.size == locked.size)
+        require(lockedResiduals.size == locked.size)
+
+        val gram = Array(locked.size) { i ->
+            DoubleArray(locked.size) { j -> dot(locked[i], locked[j]) }
+        }
+        val gramEigen = symmetricEigen(gram)
+        var maxDiagonalError = 0.0
+        var maxOffDiagonal = 0.0
+        for (i in locked.indices) for (j in locked.indices) {
+            if (i == j) maxDiagonalError = max(maxDiagonalError, abs(gram[i][i] - 1.0))
+            else maxOffDiagonal = max(maxOffDiagonal, abs(gram[i][j]))
+        }
+
+        val hLocked = Array(locked.size) { model.normal(locked[it]) }
+        var lockedSubspaceResidualSquared = 0.0
+        for (column in locked.indices) {
+            val residual = hLocked[column].copyOf()
+            for (row in locked.indices) {
+                axpy(residual, -dot(locked[row], hLocked[column]), locked[row])
+            }
+            val residualNorm = norm(residual)
+            lockedSubspaceResidualSquared += residualNorm * residualNorm
+        }
+        val lockedSubspaceResidual = sqrt(lockedSubspaceResidualSquared)
+
+        val threshold = lambdaMaxEstimate * EIGEN_NEAR_ZERO_RELATIVE_OPERATOR_THRESHOLD
+        val lockedConfirmed = locked.indices.count { index ->
+            val value = lockedValues[index]
+            val residual = lockedResiduals[index]
+            value + residual <= threshold &&
+                residual <= EIGEN_NEAR_ZERO_ABSOLUTE_RESIDUAL_TOLERANCE &&
+                residual / max(1e-30, lambdaMaxEstimate) <= EIGEN_OPERATOR_SCALE_RESIDUAL_TOLERANCE
+        }
+        val lockedBorderline = locked.indices.count { index ->
+            val value = lockedValues[index]
+            val residual = lockedResiduals[index]
+            value - residual <= threshold && value + residual > threshold &&
+                residual / max(1e-30, lambdaMaxEstimate) <= 1e-6
+        }
+        val k8BoundaryInsideCluster =
+            lockedValues[K - 1] + lockedResiduals[K - 1] <= threshold &&
+                lockedValues[K] + lockedResiduals[K] <= threshold
+
+        val deflatedOperator: (DoubleArray) -> DoubleArray = { input ->
+            val projectedInput = projectOut(input, locked)
+            projectOut(model.normal(projectedInput), locked)
+        }
+
+        // Verify projector idempotence and the symmetry/PSD properties of P H P.
+        val checkRandom = Random(SEED + 9750)
+        val rawX = DoubleArray(N) { checkRandom.nextDouble(-1.0, 1.0) }
+        val rawY = DoubleArray(N) { checkRandom.nextDouble(-1.0, 1.0) }
+        val projectedX = projectOut(rawX, locked)
+        val projectedY = projectOut(rawY, locked)
+        val projectedTwice = projectOut(projectedX, locked)
+        val projectionIdempotenceError =
+            norm(DoubleArray(N) { projectedTwice[it] - projectedX[it] }) /
+                max(1.0, norm(projectedX))
+        val hProjectedX = deflatedOperator(projectedX)
+        val hProjectedY = deflatedOperator(projectedY)
+        val symmetryLeft = dot(projectedX, hProjectedY)
+        val symmetryRight = dot(hProjectedX, projectedY)
+        val projectedSymmetryError =
+            abs(symmetryLeft - symmetryRight) /
+                max(1.0, max(abs(symmetryLeft), abs(symmetryRight)))
+        val projectedPsdRayleigh = dot(projectedX, hProjectedX) /
+            max(1e-30, dot(projectedX, projectedX))
+
+        val deflatedLobpcg = blockLobpcgWeakSubspace(
+            model = model,
+            fields = fields,
+            lambdaMaxEstimate = lambdaMaxEstimate,
+            lockedVectors = locked,
+            seedSalt = 9700
+        )
+        val deflatedLobpcgLeakage = deflatedLobpcg.vectors.maxOf { vector ->
+            locked.maxOf { lockedVector -> abs(dot(vector, lockedVector)) }
+        }
+        val complementGram = Array(K + 1) { i ->
+            DoubleArray(K + 1) { j -> dot(deflatedLobpcg.vectors[i], deflatedLobpcg.vectors[j]) }
+        }
+        var complementGramMaxOffDiagonal = 0.0
+        var complementGramMaxDiagonalError = 0.0
+        for (i in 0..K) for (j in 0..K) {
+            if (i == j) complementGramMaxDiagonalError =
+                max(complementGramMaxDiagonalError, abs(complementGram[i][j] - 1.0))
+            else complementGramMaxOffDiagonal =
+                max(complementGramMaxOffDiagonal, abs(complementGram[i][j]))
+        }
+
+        // Re-evaluate every complementary Ritz vector against the original H,
+        // not only PHP. This catches coupling back into the locked subspace.
+        val deflatedLobpcgFullHChecks = deflatedLobpcg.vectors.map { vector ->
+            val fullNormal = model.normal(vector)
+            val fullEigenvalue = dot(vector, fullNormal)
+            val fullResidual = norm(DoubleArray(N) { i ->
+                fullNormal[i] - fullEigenvalue * vector[i]
+            })
+            val fullScaledResidual = fullResidual / max(1e-30, lambdaMaxEstimate)
+            val fullLower = fullEigenvalue - fullResidual
+            val fullUpper = fullEigenvalue + fullResidual
+            val status = when {
+                fullUpper <= threshold &&
+                    fullResidual <= EIGEN_NEAR_ZERO_ABSOLUTE_RESIDUAL_TOLERANCE &&
+                    fullScaledResidual <= EIGEN_OPERATOR_SCALE_RESIDUAL_TOLERANCE ->
+                    "CONFIRMED_ADDITIONAL_NEAR_ZERO"
+                fullLower <= threshold && fullScaledResidual <= 1e-6 ->
+                    "BORDERLINE_ADDITIONAL_CANDIDATE"
+                else -> "ABOVE_NEAR_ZERO_ENVELOPE"
+            }
+            DeflatedCandidate(
+                fullEigenvalue, fullResidual, fullScaledResidual,
+                norm(projectOut(vector, locked)) / max(1e-30, norm(vector)), status
+            )
+        }
+        val deflatedLobpcgConfirmed =
+            deflatedLobpcgFullHChecks.count { it.status == "CONFIRMED_ADDITIONAL_NEAR_ZERO" }
+        val deflatedLobpcgBorderline =
+            deflatedLobpcgFullHChecks.count { it.status == "BORDERLINE_ADDITIONAL_CANDIDATE" }
+
+        // Lock the original nine plus the nine independently verified
+        // complementary candidates, then search the remaining space again.
+        val cumulativeLocked = ArrayList<DoubleArray>(2 * (K + 1)).apply {
+            addAll(locked.toList())
+            addAll(deflatedLobpcg.vectors.toList())
+        }.toTypedArray()
+        val cumulativeGram = Array(cumulativeLocked.size) { i ->
+            DoubleArray(cumulativeLocked.size) { j -> dot(cumulativeLocked[i], cumulativeLocked[j]) }
+        }
+        var cumulativeGramMaxOffDiagonal = 0.0
+        var cumulativeGramMaxDiagonalError = 0.0
+        for (i in cumulativeLocked.indices) for (j in cumulativeLocked.indices) {
+            if (i == j) cumulativeGramMaxDiagonalError =
+                max(cumulativeGramMaxDiagonalError, abs(cumulativeGram[i][j] - 1.0))
+            else cumulativeGramMaxOffDiagonal =
+                max(cumulativeGramMaxOffDiagonal, abs(cumulativeGram[i][j]))
+        }
+        val cumulativeH = Array(cumulativeLocked.size) { model.normal(cumulativeLocked[it]) }
+        var cumulativeSubspaceResidualSquared = 0.0
+        for (column in cumulativeLocked.indices) {
+            val residual = cumulativeH[column].copyOf()
+            for (row in cumulativeLocked.indices) {
+                axpy(residual, -dot(cumulativeLocked[row], cumulativeH[column]), cumulativeLocked[row])
+            }
+            val residualNorm = norm(residual)
+            cumulativeSubspaceResidualSquared += residualNorm * residualNorm
+        }
+        val cumulativeSubspaceResidual = sqrt(cumulativeSubspaceResidualSquared)
+
+        val secondDeflatedLobpcg = blockLobpcgWeakSubspace(
+            model = model,
+            fields = fields,
+            lambdaMaxEstimate = lambdaMaxEstimate,
+            lockedVectors = cumulativeLocked,
+            seedSalt = 9701
+        )
+        val secondDeflatedLeakage = secondDeflatedLobpcg.vectors.maxOf { vector ->
+            cumulativeLocked.maxOf { lockedVector -> abs(dot(vector, lockedVector)) }
+        }
+        val secondComplementGram = Array(K + 1) { i ->
+            DoubleArray(K + 1) { j ->
+                dot(secondDeflatedLobpcg.vectors[i], secondDeflatedLobpcg.vectors[j])
+            }
+        }
+        var secondGramMaxOffDiagonal = 0.0
+        var secondGramMaxDiagonalError = 0.0
+        for (i in 0..K) for (j in 0..K) {
+            if (i == j) secondGramMaxDiagonalError =
+                max(secondGramMaxDiagonalError, abs(secondComplementGram[i][j] - 1.0))
+            else secondGramMaxOffDiagonal =
+                max(secondGramMaxOffDiagonal, abs(secondComplementGram[i][j]))
+        }
+        val secondDeflatedFullHChecks = secondDeflatedLobpcg.vectors.map { vector ->
+            val fullNormal = model.normal(vector)
+            val fullEigenvalue = dot(vector, fullNormal)
+            val fullResidual = norm(DoubleArray(N) { i ->
+                fullNormal[i] - fullEigenvalue * vector[i]
+            })
+            val fullScaledResidual = fullResidual / max(1e-30, lambdaMaxEstimate)
+            val fullLower = fullEigenvalue - fullResidual
+            val fullUpper = fullEigenvalue + fullResidual
+            val status = when {
+                fullUpper <= threshold &&
+                    fullResidual <= EIGEN_NEAR_ZERO_ABSOLUTE_RESIDUAL_TOLERANCE &&
+                    fullScaledResidual <= EIGEN_OPERATOR_SCALE_RESIDUAL_TOLERANCE ->
+                    "CONFIRMED_ADDITIONAL_NEAR_ZERO"
+                fullLower <= threshold && fullScaledResidual <= 1e-6 ->
+                    "BORDERLINE_ADDITIONAL_CANDIDATE"
+                else -> "ABOVE_NEAR_ZERO_ENVELOPE"
+            }
+            DeflatedCandidate(
+                fullEigenvalue, fullResidual, fullScaledResidual,
+                norm(projectOut(vector, cumulativeLocked)) / max(1e-30, norm(vector)), status
+            )
+        }
+        val secondDeflatedConfirmed =
+            secondDeflatedFullHChecks.count { it.status == "CONFIRMED_ADDITIONAL_NEAR_ZERO" }
+        val secondDeflatedBorderline =
+            secondDeflatedFullHChecks.count { it.status == "BORDERLINE_ADDITIONAL_CANDIDATE" }
+
+        // Extend the verified basis to 27 vectors and look for the next block.
+        val thirdCumulativeLocked = ArrayList<DoubleArray>(3 * (K + 1)).apply {
+            addAll(cumulativeLocked.toList())
+            addAll(secondDeflatedLobpcg.vectors.toList())
+        }.toTypedArray()
+        val thirdCumulativeGram = Array(thirdCumulativeLocked.size) { i ->
+            DoubleArray(thirdCumulativeLocked.size) { j ->
+                dot(thirdCumulativeLocked[i], thirdCumulativeLocked[j])
+            }
+        }
+        var thirdCumulativeGramMaxOffDiagonal = 0.0
+        var thirdCumulativeGramMaxDiagonalError = 0.0
+        for (i in thirdCumulativeLocked.indices) for (j in thirdCumulativeLocked.indices) {
+            if (i == j) thirdCumulativeGramMaxDiagonalError =
+                max(thirdCumulativeGramMaxDiagonalError, abs(thirdCumulativeGram[i][j] - 1.0))
+            else thirdCumulativeGramMaxOffDiagonal =
+                max(thirdCumulativeGramMaxOffDiagonal, abs(thirdCumulativeGram[i][j]))
+        }
+        val thirdCumulativeH = Array(thirdCumulativeLocked.size) {
+            model.normal(thirdCumulativeLocked[it])
+        }
+        var thirdCumulativeSubspaceResidualSquared = 0.0
+        for (column in thirdCumulativeLocked.indices) {
+            val residual = thirdCumulativeH[column].copyOf()
+            for (row in thirdCumulativeLocked.indices) {
+                axpy(residual, -dot(thirdCumulativeLocked[row], thirdCumulativeH[column]),
+                    thirdCumulativeLocked[row])
+            }
+            val residualNorm = norm(residual)
+            thirdCumulativeSubspaceResidualSquared += residualNorm * residualNorm
+        }
+        val thirdCumulativeSubspaceResidual = sqrt(thirdCumulativeSubspaceResidualSquared)
+
+        val thirdDeflatedLobpcg = blockLobpcgWeakSubspace(
+            model = model,
+            fields = fields,
+            lambdaMaxEstimate = lambdaMaxEstimate,
+            lockedVectors = thirdCumulativeLocked,
+            seedSalt = 9702
+        )
+        val thirdDeflatedLeakage = thirdDeflatedLobpcg.vectors.maxOf { vector ->
+            thirdCumulativeLocked.maxOf { lockedVector -> abs(dot(vector, lockedVector)) }
+        }
+        val thirdComplementGram = Array(K + 1) { i ->
+            DoubleArray(K + 1) { j ->
+                dot(thirdDeflatedLobpcg.vectors[i], thirdDeflatedLobpcg.vectors[j])
+            }
+        }
+        var thirdGramMaxOffDiagonal = 0.0
+        var thirdGramMaxDiagonalError = 0.0
+        for (i in 0..K) for (j in 0..K) {
+            if (i == j) thirdGramMaxDiagonalError =
+                max(thirdGramMaxDiagonalError, abs(thirdComplementGram[i][j] - 1.0))
+            else thirdGramMaxOffDiagonal =
+                max(thirdGramMaxOffDiagonal, abs(thirdComplementGram[i][j]))
+        }
+        val thirdDeflatedFullHChecks = thirdDeflatedLobpcg.vectors.map { vector ->
+            val fullNormal = model.normal(vector)
+            val fullEigenvalue = dot(vector, fullNormal)
+            val fullResidual = norm(DoubleArray(N) { i ->
+                fullNormal[i] - fullEigenvalue * vector[i]
+            })
+            val fullScaledResidual = fullResidual / max(1e-30, lambdaMaxEstimate)
+            val fullLower = fullEigenvalue - fullResidual
+            val fullUpper = fullEigenvalue + fullResidual
+            val status = when {
+                fullUpper <= threshold &&
+                    fullResidual <= EIGEN_NEAR_ZERO_ABSOLUTE_RESIDUAL_TOLERANCE &&
+                    fullScaledResidual <= EIGEN_OPERATOR_SCALE_RESIDUAL_TOLERANCE ->
+                    "CONFIRMED_ADDITIONAL_NEAR_ZERO"
+                fullLower <= threshold && fullScaledResidual <= 1e-6 ->
+                    "BORDERLINE_ADDITIONAL_CANDIDATE"
+                else -> "ABOVE_NEAR_ZERO_ENVELOPE"
+            }
+            DeflatedCandidate(
+                fullEigenvalue, fullResidual, fullScaledResidual,
+                norm(projectOut(vector, thirdCumulativeLocked)) / max(1e-30, norm(vector)),
+                status
+            )
+        }
+        val thirdDeflatedConfirmed =
+            thirdDeflatedFullHChecks.count { it.status == "CONFIRMED_ADDITIONAL_NEAR_ZERO" }
+        val thirdDeflatedBorderline =
+            thirdDeflatedFullHChecks.count { it.status == "BORDERLINE_ADDITIONAL_CANDIDATE" }
+
+        // Extend the verified basis to 36 and search for the first modes above it.
+        val fourthCumulativeLocked = ArrayList<DoubleArray>(4 * (K + 1)).apply {
+            addAll(thirdCumulativeLocked.toList())
+            addAll(thirdDeflatedLobpcg.vectors.toList())
+        }.toTypedArray()
+        val fourthCumulativeGram = Array(fourthCumulativeLocked.size) { i ->
+            DoubleArray(fourthCumulativeLocked.size) { j ->
+                dot(fourthCumulativeLocked[i], fourthCumulativeLocked[j])
+            }
+        }
+        var fourthCumulativeGramMaxOffDiagonal = 0.0
+        var fourthCumulativeGramMaxDiagonalError = 0.0
+        for (i in fourthCumulativeLocked.indices) for (j in fourthCumulativeLocked.indices) {
+            if (i == j) fourthCumulativeGramMaxDiagonalError =
+                max(fourthCumulativeGramMaxDiagonalError, abs(fourthCumulativeGram[i][j] - 1.0))
+            else fourthCumulativeGramMaxOffDiagonal =
+                max(fourthCumulativeGramMaxOffDiagonal, abs(fourthCumulativeGram[i][j]))
+        }
+        val fourthCumulativeH = Array(fourthCumulativeLocked.size) {
+            model.normal(fourthCumulativeLocked[it])
+        }
+        var fourthCumulativeSubspaceResidualSquared = 0.0
+        for (column in fourthCumulativeLocked.indices) {
+            val residual = fourthCumulativeH[column].copyOf()
+            for (row in fourthCumulativeLocked.indices) {
+                axpy(residual, -dot(fourthCumulativeLocked[row], fourthCumulativeH[column]),
+                    fourthCumulativeLocked[row])
+            }
+            val residualNorm = norm(residual)
+            fourthCumulativeSubspaceResidualSquared += residualNorm * residualNorm
+        }
+        val fourthCumulativeSubspaceResidual = sqrt(fourthCumulativeSubspaceResidualSquared)
+
+        val fourthDeflatedLobpcg = blockLobpcgWeakSubspace(
+            model = model,
+            fields = fields,
+            lambdaMaxEstimate = lambdaMaxEstimate,
+            lockedVectors = fourthCumulativeLocked,
+            seedSalt = 9703
+        )
+        val fourthDeflatedLeakage = fourthDeflatedLobpcg.vectors.maxOf { vector ->
+            fourthCumulativeLocked.maxOf { lockedVector -> abs(dot(vector, lockedVector)) }
+        }
+        val fourthComplementGram = Array(K + 1) { i ->
+            DoubleArray(K + 1) { j ->
+                dot(fourthDeflatedLobpcg.vectors[i], fourthDeflatedLobpcg.vectors[j])
+            }
+        }
+        var fourthGramMaxOffDiagonal = 0.0
+        var fourthGramMaxDiagonalError = 0.0
+        for (i in 0..K) for (j in 0..K) {
+            if (i == j) fourthGramMaxDiagonalError =
+                max(fourthGramMaxDiagonalError, abs(fourthComplementGram[i][j] - 1.0))
+            else fourthGramMaxOffDiagonal =
+                max(fourthGramMaxOffDiagonal, abs(fourthComplementGram[i][j]))
+        }
+        val fourthDeflatedFullHChecks = fourthDeflatedLobpcg.vectors.map { vector ->
+            val fullNormal = model.normal(vector)
+            val fullEigenvalue = dot(vector, fullNormal)
+            val fullResidual = norm(DoubleArray(N) { i ->
+                fullNormal[i] - fullEigenvalue * vector[i]
+            })
+            val fullScaledResidual = fullResidual / max(1e-30, lambdaMaxEstimate)
+            val fullLower = fullEigenvalue - fullResidual
+            val fullUpper = fullEigenvalue + fullResidual
+            val status = when {
+                fullUpper <= threshold &&
+                    fullResidual <= EIGEN_NEAR_ZERO_ABSOLUTE_RESIDUAL_TOLERANCE &&
+                    fullScaledResidual <= EIGEN_OPERATOR_SCALE_RESIDUAL_TOLERANCE ->
+                    "CONFIRMED_ADDITIONAL_NEAR_ZERO"
+                fullLower <= threshold && fullScaledResidual <= 1e-6 ->
+                    "BORDERLINE_ADDITIONAL_CANDIDATE"
+                else -> "ABOVE_NEAR_ZERO_ENVELOPE"
+            }
+            DeflatedCandidate(
+                fullEigenvalue, fullResidual, fullScaledResidual,
+                norm(projectOut(vector, fourthCumulativeLocked)) / max(1e-30, norm(vector)),
+                status
+            )
+        }
+        val fourthDeflatedConfirmed =
+            fourthDeflatedFullHChecks.count { it.status == "CONFIRMED_ADDITIONAL_NEAR_ZERO" }
+        val fourthDeflatedBorderline =
+            fourthDeflatedFullHChecks.count { it.status == "BORDERLINE_ADDITIONAL_CANDIDATE" }
+
+        // Lock all 45 independently checked directions and inspect the next block.
+        val fifthCumulativeLocked = ArrayList<DoubleArray>(5 * (K + 1)).apply {
+            addAll(fourthCumulativeLocked.toList())
+            addAll(fourthDeflatedLobpcg.vectors.toList())
+        }.toTypedArray()
+        val fifthCumulativeGram = Array(fifthCumulativeLocked.size) { i ->
+            DoubleArray(fifthCumulativeLocked.size) { j ->
+                dot(fifthCumulativeLocked[i], fifthCumulativeLocked[j])
+            }
+        }
+        var fifthCumulativeGramMaxOffDiagonal = 0.0
+        var fifthCumulativeGramMaxDiagonalError = 0.0
+        for (i in fifthCumulativeLocked.indices) for (j in fifthCumulativeLocked.indices) {
+            if (i == j) fifthCumulativeGramMaxDiagonalError =
+                max(fifthCumulativeGramMaxDiagonalError, abs(fifthCumulativeGram[i][j] - 1.0))
+            else fifthCumulativeGramMaxOffDiagonal =
+                max(fifthCumulativeGramMaxOffDiagonal, abs(fifthCumulativeGram[i][j]))
+        }
+        val fifthCumulativeH = Array(fifthCumulativeLocked.size) {
+            model.normal(fifthCumulativeLocked[it])
+        }
+        var fifthCumulativeSubspaceResidualSquared = 0.0
+        for (column in fifthCumulativeLocked.indices) {
+            val residual = fifthCumulativeH[column].copyOf()
+            for (row in fifthCumulativeLocked.indices) {
+                axpy(residual, -dot(fifthCumulativeLocked[row], fifthCumulativeH[column]),
+                    fifthCumulativeLocked[row])
+            }
+            val residualNorm = norm(residual)
+            fifthCumulativeSubspaceResidualSquared += residualNorm * residualNorm
+        }
+        val fifthCumulativeSubspaceResidual = sqrt(fifthCumulativeSubspaceResidualSquared)
+
+        val fifthDeflatedLobpcg = blockLobpcgWeakSubspace(
+            model = model,
+            fields = fields,
+            lambdaMaxEstimate = lambdaMaxEstimate,
+            lockedVectors = fifthCumulativeLocked,
+            seedSalt = 9704
+        )
+        val fifthDeflatedLeakage = fifthDeflatedLobpcg.vectors.maxOf { vector ->
+            fifthCumulativeLocked.maxOf { lockedVector -> abs(dot(vector, lockedVector)) }
+        }
+        val fifthComplementGram = Array(K + 1) { i ->
+            DoubleArray(K + 1) { j ->
+                dot(fifthDeflatedLobpcg.vectors[i], fifthDeflatedLobpcg.vectors[j])
+            }
+        }
+        var fifthGramMaxOffDiagonal = 0.0
+        var fifthGramMaxDiagonalError = 0.0
+        for (i in 0..K) for (j in 0..K) {
+            if (i == j) fifthGramMaxDiagonalError =
+                max(fifthGramMaxDiagonalError, abs(fifthComplementGram[i][j] - 1.0))
+            else fifthGramMaxOffDiagonal =
+                max(fifthGramMaxOffDiagonal, abs(fifthComplementGram[i][j]))
+        }
+        val fifthDeflatedFullHChecks = fifthDeflatedLobpcg.vectors.map { vector ->
+            val fullNormal = model.normal(vector)
+            val fullEigenvalue = dot(vector, fullNormal)
+            val fullResidual = norm(DoubleArray(N) { i ->
+                fullNormal[i] - fullEigenvalue * vector[i]
+            })
+            val fullScaledResidual = fullResidual / max(1e-30, lambdaMaxEstimate)
+            val fullLower = fullEigenvalue - fullResidual
+            val fullUpper = fullEigenvalue + fullResidual
+            val status = when {
+                fullUpper <= threshold &&
+                    fullResidual <= EIGEN_NEAR_ZERO_ABSOLUTE_RESIDUAL_TOLERANCE &&
+                    fullScaledResidual <= EIGEN_OPERATOR_SCALE_RESIDUAL_TOLERANCE ->
+                    "CONFIRMED_ADDITIONAL_NEAR_ZERO"
+                fullLower <= threshold && fullScaledResidual <= 1e-6 ->
+                    "BORDERLINE_ADDITIONAL_CANDIDATE"
+                else -> "ABOVE_NEAR_ZERO_ENVELOPE"
+            }
+            DeflatedCandidate(
+                fullEigenvalue, fullResidual, fullScaledResidual,
+                norm(projectOut(vector, fifthCumulativeLocked)) / max(1e-30, norm(vector)),
+                status
+            )
+        }
+        val fifthDeflatedConfirmed =
+            fifthDeflatedFullHChecks.count { it.status == "CONFIRMED_ADDITIONAL_NEAR_ZERO" }
+        val fifthDeflatedBorderline =
+            fifthDeflatedFullHChecks.count { it.status == "BORDERLINE_ADDITIONAL_CANDIDATE" }
+
+        val fourthDeflatedOperator: (DoubleArray) -> DoubleArray = { input ->
+            val projectedInput = projectOut(input, fourthCumulativeLocked)
+            projectOut(model.normal(projectedInput), fourthCumulativeLocked)
+        }
+        val fourthSlqProbeCount = 12
+        val fourthSlqLanczosSteps = 160
+        val fourthSlqProbeNodes = ArrayList<List<Node>>(fourthSlqProbeCount)
+        var fourthSlqMaximumBasisLeakage = 0.0
+        for (probeIndex in 0 until fourthSlqProbeCount) {
+            val random = Random(SEED + 10100 + probeIndex)
+            val raw = DoubleArray(N) { if (random.nextBoolean()) 1.0 else -1.0 }
+            val start = projectOut(raw, fourthCumulativeLocked)
+            check(norm(start) > 1e-12) { "Fourth-stage deflated SLQ probe collapsed" }
+            val run = lanczos(fourthDeflatedOperator, start, fourthSlqLanczosSteps)
+            fourthSlqProbeNodes += nodes(run, dot(start, start))
+            for (basisVector in run.basis) for (lockedVector in fourthCumulativeLocked) {
+                fourthSlqMaximumBasisLeakage =
+                    max(fourthSlqMaximumBasisLeakage, abs(dot(basisVector, lockedVector)))
+            }
+        }
+        val fourthSlqLines = RANK_FACTORS.map { factor ->
+            val currentThreshold = lambdaMaxEstimate * factor
+            val estimates = fourthSlqProbeNodes.map { probe ->
+                probe.filter { it.value <= currentThreshold }.sumOf { it.weight }
+            }
+            val mean = estimates.average()
+            val variance = estimates.sumOf { (it - mean) * (it - mean) } /
+                max(1, estimates.size - 1).toDouble()
+            val confidence = 2.201 * sqrt(variance / estimates.size)
+            val straddling = fourthSlqProbeNodes.sumOf { probe ->
+                probe.count { it.value - it.residual <= currentThreshold &&
+                    it.value + it.residual >= currentThreshold }
+            }
+            DeflatedThresholdLine(
+                factor, currentThreshold, mean, confidence, straddling,
+                if (straddling > 0) "UNRESOLVED" else "STOCHASTIC_ESTIMATE_ONLY"
+            )
+        }
+
+        val thirdDeflatedOperator: (DoubleArray) -> DoubleArray = { input ->
+            val projectedInput = projectOut(input, thirdCumulativeLocked)
+            projectOut(model.normal(projectedInput), thirdCumulativeLocked)
+        }
+        val thirdSlqProbeCount = 12
+        val thirdSlqLanczosSteps = 160
+        val thirdSlqProbeNodes = ArrayList<List<Node>>(thirdSlqProbeCount)
+        var thirdSlqMaximumBasisLeakage = 0.0
+        for (probeIndex in 0 until thirdSlqProbeCount) {
+            val random = Random(SEED + 10000 + probeIndex)
+            val raw = DoubleArray(N) { if (random.nextBoolean()) 1.0 else -1.0 }
+            val start = projectOut(raw, thirdCumulativeLocked)
+            check(norm(start) > 1e-12) { "Third-stage deflated SLQ probe collapsed" }
+            val run = lanczos(thirdDeflatedOperator, start, thirdSlqLanczosSteps)
+            thirdSlqProbeNodes += nodes(run, dot(start, start))
+            for (basisVector in run.basis) for (lockedVector in thirdCumulativeLocked) {
+                thirdSlqMaximumBasisLeakage =
+                    max(thirdSlqMaximumBasisLeakage, abs(dot(basisVector, lockedVector)))
+            }
+        }
+        val thirdSlqLines = RANK_FACTORS.map { factor ->
+            val currentThreshold = lambdaMaxEstimate * factor
+            val estimates = thirdSlqProbeNodes.map { probe ->
+                probe.filter { it.value <= currentThreshold }.sumOf { it.weight }
+            }
+            val mean = estimates.average()
+            val variance = estimates.sumOf { (it - mean) * (it - mean) } /
+                max(1, estimates.size - 1).toDouble()
+            val confidence = 2.201 * sqrt(variance / estimates.size)
+            val straddling = thirdSlqProbeNodes.sumOf { probe ->
+                probe.count { it.value - it.residual <= currentThreshold &&
+                    it.value + it.residual >= currentThreshold }
+            }
+            DeflatedThresholdLine(
+                factor, currentThreshold, mean, confidence, straddling,
+                if (straddling > 0) "UNRESOLVED" else "STOCHASTIC_ESTIMATE_ONLY"
+            )
+        }
+
+        val secondDeflatedOperator: (DoubleArray) -> DoubleArray = { input ->
+            val projectedInput = projectOut(input, cumulativeLocked)
+            projectOut(model.normal(projectedInput), cumulativeLocked)
+        }
+        val secondSlqProbeCount = 12
+        val secondSlqLanczosSteps = 128
+        val secondSlqProbeNodes = ArrayList<List<Node>>(secondSlqProbeCount)
+        var secondSlqMaximumBasisLeakage = 0.0
+        for (probeIndex in 0 until secondSlqProbeCount) {
+            val random = Random(SEED + 9900 + probeIndex)
+            val raw = DoubleArray(N) { if (random.nextBoolean()) 1.0 else -1.0 }
+            val start = projectOut(raw, cumulativeLocked)
+            check(norm(start) > 1e-12) { "Second-stage deflated SLQ probe collapsed" }
+            val run = lanczos(secondDeflatedOperator, start, secondSlqLanczosSteps)
+            secondSlqProbeNodes += nodes(run, dot(start, start))
+            for (basisVector in run.basis) for (lockedVector in cumulativeLocked) {
+                secondSlqMaximumBasisLeakage =
+                    max(secondSlqMaximumBasisLeakage, abs(dot(basisVector, lockedVector)))
+            }
+        }
+        val secondSlqLines = RANK_FACTORS.map { factor ->
+            val currentThreshold = lambdaMaxEstimate * factor
+            val estimates = secondSlqProbeNodes.map { probe ->
+                probe.filter { it.value <= currentThreshold }.sumOf { it.weight }
+            }
+            val mean = estimates.average()
+            val variance = estimates.sumOf { (it - mean) * (it - mean) } /
+                max(1, estimates.size - 1).toDouble()
+            val confidence = 2.201 * sqrt(variance / estimates.size)
+            val straddling = secondSlqProbeNodes.sumOf { probe ->
+                probe.count { it.value - it.residual <= currentThreshold &&
+                    it.value + it.residual >= currentThreshold }
+            }
+            DeflatedThresholdLine(
+                factor, currentThreshold, mean, confidence, straddling,
+                if (straddling > 0) "UNRESOLVED" else "STOCHASTIC_ESTIMATE_ONLY"
+            )
+        }
+
+        val probeCount = 8
+        val lanczosSteps = 96
+        val acceptedVectors = ArrayList<DoubleArray>()
+        val additional = ArrayList<DeflatedCandidate>()
+        val probeNodes = ArrayList<List<Node>>(probeCount)
+        var maximumBasisLeakage = 0.0
+
+        for (probeIndex in 0 until probeCount) {
+            val random = Random(SEED + 9800 + probeIndex)
+            val raw = DoubleArray(N) { if (random.nextBoolean()) 1.0 else -1.0 }
+            val start = projectOut(raw, locked)
+            val startNorm = norm(start)
+            check(startNorm > 1e-12 && startNorm.isFinite()) {
+                "Deflated Lanczos probe collapsed after projection"
+            }
+            val run = lanczos(deflatedOperator, start, lanczosSteps)
+            probeNodes += nodes(run, dot(start, start))
+
+            for (basisVector in run.basis) {
+                for (lockedVector in locked) {
+                    maximumBasisLeakage = max(maximumBasisLeakage, abs(dot(basisVector, lockedVector)))
+                }
+            }
+
+            val projectedEigen = tridiagonalEigen(run.diagonal, run.off)
+            val candidateLimit = minOf(16, projectedEigen.values.size)
+            for (ritzIndex in 0 until candidateLimit) {
+                if (acceptedVectors.size >= 24) break
+                val rawRitz = DoubleArray(N)
+                for (basisIndex in run.basis.indices) {
+                    axpy(rawRitz, projectedEigen.vectors[basisIndex][ritzIndex], run.basis[basisIndex])
+                }
+                val projectedRitz = projectOut(rawRitz, locked)
+                val originalNorm = norm(projectedRitz)
+                if (!originalNorm.isFinite() || originalNorm <= 1e-12) continue
+
+                val independent = projectedRitz.copyOf()
+                repeat(2) {
+                    for (accepted in acceptedVectors) {
+                        axpy(independent, -dot(accepted, independent), accepted)
+                    }
+                }
+                val independentNorm = norm(independent)
+                val independenceFraction = independentNorm / originalNorm
+                if (!independenceFraction.isFinite() || independenceFraction <= 1e-3) continue
+
+                val vector = scale(independent, 1.0 / independentNorm)
+                val normal = model.normal(vector)
+                val eigenvalue = dot(vector, normal)
+                val residual = norm(DoubleArray(N) { i -> normal[i] - eigenvalue * vector[i] })
+                val scaledResidual = residual / max(1e-30, lambdaMaxEstimate)
+                if (!eigenvalue.isFinite() || !residual.isFinite() || scaledResidual > 1e-4) continue
+
+                val lower = eigenvalue - residual
+                val upper = eigenvalue + residual
+                val status = when {
+                    upper <= threshold &&
+                        residual <= EIGEN_NEAR_ZERO_ABSOLUTE_RESIDUAL_TOLERANCE &&
+                        scaledResidual <= EIGEN_OPERATOR_SCALE_RESIDUAL_TOLERANCE ->
+                        "CONFIRMED_ADDITIONAL_NEAR_ZERO"
+                    lower <= threshold && scaledResidual <= 1e-6 ->
+                        "BORDERLINE_ADDITIONAL_CANDIDATE"
+                    else -> "ABOVE_NEAR_ZERO_ENVELOPE"
+                }
+                acceptedVectors += vector
+                additional += DeflatedCandidate(
+                    eigenvalue, residual, scaledResidual, independenceFraction, status
+                )
+            }
+        }
+
+        // The candidate bracket uses the separate locked LOBPCG solve.
+        // Deflated Lanczos remains an independent broad-spectrum cross-check.
+        val candidateLower = lockedConfirmed + deflatedLobpcgConfirmed +
+            secondDeflatedConfirmed + thirdDeflatedConfirmed + fourthDeflatedConfirmed +
+            fifthDeflatedConfirmed
+        val candidateUpper = candidateLower + lockedBorderline + deflatedLobpcgBorderline +
+            secondDeflatedBorderline + thirdDeflatedBorderline + fourthDeflatedBorderline +
+            fifthDeflatedBorderline
+        val minimumAdditionalIndex = deflatedLobpcg.values.indices.minByOrNull {
+            deflatedLobpcg.values[it]
+        }
+
+        val slqLines = RANK_FACTORS.map { factor ->
+            val currentThreshold = lambdaMaxEstimate * factor
+            val estimates = probeNodes.map { probe ->
+                probe.filter { it.value <= currentThreshold }.sumOf { it.weight }
+            }
+            val mean = estimates.average()
+            val variance = estimates.sumOf { (it - mean) * (it - mean) } /
+                max(1, estimates.size - 1).toDouble()
+            val confidence = 2.365 * sqrt(variance / estimates.size)
+            val straddling = probeNodes.sumOf { probe ->
+                probe.count { it.value - it.residual <= currentThreshold &&
+                    it.value + it.residual >= currentThreshold }
+            }
+            DeflatedThresholdLine(
+                factor, currentThreshold, mean, confidence, straddling,
+                if (straddling > 0) "UNRESOLVED" else "STOCHASTIC_ESTIMATE_ONLY"
+            )
+        }
+
+        return DeflatedNullspace(
+            lockedModeCount = locked.size,
+            lockedConfirmedLowerBound = lockedConfirmed,
+            additionalConfirmedCount = deflatedLobpcgConfirmed +
+                secondDeflatedConfirmed + thirdDeflatedConfirmed + fourthDeflatedConfirmed +
+                fifthDeflatedConfirmed,
+            additionalBorderlineCount = lockedBorderline + deflatedLobpcgBorderline +
+                secondDeflatedBorderline + thirdDeflatedBorderline + fourthDeflatedBorderline +
+                fifthDeflatedBorderline,
+            candidateCountLowerBound = candidateLower,
+            observedCandidateCountUpperBound = candidateUpper,
+            globalNullityUpperBoundCertified = false,
+            k8BoundaryInsideLockedNearZeroCluster = k8BoundaryInsideCluster,
+            maxLockedDiagonalError = maxDiagonalError,
+            maxLockedOffDiagonal = maxOffDiagonal,
+            lockedGramMinimumEigenvalue = gramEigen.values.minOrNull() ?: Double.NaN,
+            lockedGramMaximumEigenvalue = gramEigen.values.maxOrNull() ?: Double.NaN,
+            lockedSubspaceResidualFrobenius = lockedSubspaceResidual,
+            projectionIdempotenceRelativeError = projectionIdempotenceError,
+            projectedSymmetryRelativeError = projectedSymmetryError,
+            projectedPsdRayleigh = projectedPsdRayleigh,
+            maxDeflatedBasisLeakage = maximumBasisLeakage,
+            minimumAdditionalRitzValue = minimumAdditionalIndex?.let { deflatedLobpcg.values[it] }
+                ?: deflatedLobpcg.values[0],
+            minimumAdditionalRitzResidual = minimumAdditionalIndex?.let { deflatedLobpcg.residuals[it] }
+                ?: deflatedLobpcg.residuals[0],
+            deflatedLanczosProbes = probeCount,
+            deflatedLanczosSteps = lanczosSteps,
+            deflatedLobpcg = deflatedLobpcg,
+            deflatedLobpcgLambdaMax = lambdaMaxEstimate,
+            deflatedLobpcgConfirmedCount = deflatedLobpcgConfirmed,
+            deflatedLobpcgBorderlineCount = deflatedLobpcgBorderline,
+            deflatedLobpcgMaximumLockedLeakage = deflatedLobpcgLeakage,
+            deflatedComplementGramMaximumOffDiagonal = complementGramMaxOffDiagonal,
+            deflatedComplementGramMaximumDiagonalError = complementGramMaxDiagonalError,
+            deflatedLobpcgFullHChecks = deflatedLobpcgFullHChecks,
+            cumulativeLockedModeCount = cumulativeLocked.size,
+            cumulativeLockedGramMaximumOffDiagonal = cumulativeGramMaxOffDiagonal,
+            cumulativeLockedGramMaximumDiagonalError = cumulativeGramMaxDiagonalError,
+            cumulativeLockedSubspaceResidualFrobenius = cumulativeSubspaceResidual,
+            secondDeflatedLobpcg = secondDeflatedLobpcg,
+            secondDeflatedLobpcgLambdaMax = lambdaMaxEstimate,
+            secondDeflatedLobpcgConfirmedCount = secondDeflatedConfirmed,
+            secondDeflatedLobpcgBorderlineCount = secondDeflatedBorderline,
+            secondDeflatedLobpcgMaximumLockedLeakage = secondDeflatedLeakage,
+            secondComplementGramMaximumOffDiagonal = secondGramMaxOffDiagonal,
+            secondComplementGramMaximumDiagonalError = secondGramMaxDiagonalError,
+            secondDeflatedLobpcgFullHChecks = secondDeflatedFullHChecks,
+            secondDeflatedSlqProbes = secondSlqProbeCount,
+            secondDeflatedSlqSteps = secondSlqLanczosSteps,
+            secondDeflatedSlqMaximumLockedLeakage = secondSlqMaximumBasisLeakage,
+            secondDeflatedSlqThresholds = secondSlqLines,
+            thirdCumulativeLockedModeCount = thirdCumulativeLocked.size,
+            thirdCumulativeLockedGramMaximumOffDiagonal = thirdCumulativeGramMaxOffDiagonal,
+            thirdCumulativeLockedGramMaximumDiagonalError = thirdCumulativeGramMaxDiagonalError,
+            thirdCumulativeLockedSubspaceResidualFrobenius = thirdCumulativeSubspaceResidual,
+            thirdDeflatedLobpcg = thirdDeflatedLobpcg,
+            thirdDeflatedLobpcgLambdaMax = lambdaMaxEstimate,
+            thirdDeflatedLobpcgConfirmedCount = thirdDeflatedConfirmed,
+            thirdDeflatedLobpcgBorderlineCount = thirdDeflatedBorderline,
+            thirdDeflatedLobpcgMaximumLockedLeakage = thirdDeflatedLeakage,
+            thirdComplementGramMaximumOffDiagonal = thirdGramMaxOffDiagonal,
+            thirdComplementGramMaximumDiagonalError = thirdGramMaxDiagonalError,
+            thirdDeflatedLobpcgFullHChecks = thirdDeflatedFullHChecks,
+            fourthCumulativeLockedModeCount = fourthCumulativeLocked.size,
+            fourthCumulativeLockedGramMaximumOffDiagonal = fourthCumulativeGramMaxOffDiagonal,
+            fourthCumulativeLockedGramMaximumDiagonalError = fourthCumulativeGramMaxDiagonalError,
+            fourthCumulativeLockedSubspaceResidualFrobenius = fourthCumulativeSubspaceResidual,
+            fourthDeflatedLobpcg = fourthDeflatedLobpcg,
+            fourthDeflatedLobpcgLambdaMax = lambdaMaxEstimate,
+            fourthDeflatedLobpcgConfirmedCount = fourthDeflatedConfirmed,
+            fourthDeflatedLobpcgBorderlineCount = fourthDeflatedBorderline,
+            fourthDeflatedLobpcgMaximumLockedLeakage = fourthDeflatedLeakage,
+            fourthComplementGramMaximumOffDiagonal = fourthGramMaxOffDiagonal,
+            fourthComplementGramMaximumDiagonalError = fourthGramMaxDiagonalError,
+            fourthDeflatedLobpcgFullHChecks = fourthDeflatedFullHChecks,
+            fifthCumulativeLockedModeCount = fifthCumulativeLocked.size,
+            fifthCumulativeLockedGramMaximumOffDiagonal = fifthCumulativeGramMaxOffDiagonal,
+            fifthCumulativeLockedGramMaximumDiagonalError = fifthCumulativeGramMaxDiagonalError,
+            fifthCumulativeLockedSubspaceResidualFrobenius = fifthCumulativeSubspaceResidual,
+            fifthDeflatedLobpcg = fifthDeflatedLobpcg,
+            fifthDeflatedLobpcgLambdaMax = lambdaMaxEstimate,
+            fifthDeflatedLobpcgConfirmedCount = fifthDeflatedConfirmed,
+            fifthDeflatedLobpcgBorderlineCount = fifthDeflatedBorderline,
+            fifthDeflatedLobpcgMaximumLockedLeakage = fifthDeflatedLeakage,
+            fifthComplementGramMaximumOffDiagonal = fifthGramMaxOffDiagonal,
+            fifthComplementGramMaximumDiagonalError = fifthGramMaxDiagonalError,
+            fifthDeflatedLobpcgFullHChecks = fifthDeflatedFullHChecks,
+            fourthDeflatedSlqProbes = fourthSlqProbeCount,
+            fourthDeflatedSlqSteps = fourthSlqLanczosSteps,
+            fourthDeflatedSlqMaximumLockedLeakage = fourthSlqMaximumBasisLeakage,
+            fourthDeflatedSlqThresholds = fourthSlqLines,
+            thirdDeflatedSlqProbes = thirdSlqProbeCount,
+            thirdDeflatedSlqSteps = thirdSlqLanczosSteps,
+            thirdDeflatedSlqMaximumLockedLeakage = thirdSlqMaximumBasisLeakage,
+            thirdDeflatedSlqThresholds = thirdSlqLines,
+            additionalCandidates = additional,
+            slqThresholds = slqLines
+        )
+    }
+
+    private data class Angles(val left: String,val right: String,val degrees: DoubleArray)
+    private fun principalAngles(a:Array<DoubleArray>,b:Array<DoubleArray>,left:String,right:String):Angles {
+        val cross=Array(K){i->DoubleArray(K){j->dot(a[i],b[j])}}
+        val gram=Array(K){i->DoubleArray(K){j->(0 until K).sumOf{r->cross[r][i]*cross[r][j]}}}
+        val eigen=symmetricEigen(gram).values
+        val cosines=eigen.map{sqrt(it.coerceIn(0.0,1.0))}.sortedDescending()
+        return Angles(left,right,DoubleArray(K){acos(cosines[it])*180.0/Math.PI})
+    }
+
+    private fun jnum(x:Double)=if(x.isFinite())java.lang.Double.toString(x) else "null"
+    private fun jstr(s:String)="\""+s+"\""
+    private fun jarr(values:Iterable<Double>)=values.joinToString(prefix="[",postfix="]"){jnum(it)}
+    private fun jweak(w:Weak,lambdaMax:Double):String {
+        val modes=(0..K).joinToString(prefix="[",postfix="]"){i->
+            val nearZero = abs(w.values[i]) <= lambdaMax * EIGEN_NEAR_ZERO_RELATIVE_OPERATOR_THRESHOLD
+            val eigenvalueStatus = if (nearZero) "NEAR_ZERO_WITHIN_OPERATOR_SCALE_RESIDUAL"
+                else "NONZERO_EIGENVALUE_RELATIVE_RESIDUAL_TESTED"
+            "{\"index\":${i+1},\"eigenvalue\":${jnum(w.values[i])},"+
+                "\"absoluteRitzResidual\":${jnum(w.residuals[i])},"+
+                "\"relativeToEigenvalue\":${jnum(w.relativeResiduals[i])},"+
+                "\"relativeToOperatorScale\":${jnum(w.operatorScaledResiduals[i])},"+
+                "\"eigenvalueStatus\":${jstr(eigenvalueStatus)}}"
+        }
+        val classifications=RANK_FACTORS.joinToString(prefix="[",postfix="]"){factor->
+            val threshold=lambdaMax*factor
+            val pairs=(0..K).joinToString(prefix="[",postfix="]"){i->
+                val lower=w.values[i]-w.residuals[i]
+                val upper=w.values[i]+w.residuals[i]
+                val status=when {
+                    upper<threshold -> "BELOW_THRESHOLD"
+                    lower>threshold -> "ABOVE_THRESHOLD"
+                    else -> "UNRESOLVED"
+                }
+                "{\"index\":${i+1},\"status\":${jstr(status)},\"lowerResidualBound\":${jnum(lower)},\"upperResidualBound\":${jnum(upper)}}"
+            }
+            "{\"factor\":${jnum(factor)},\"threshold\":${jnum(threshold)},\"perRitzPairRelations\":$pairs}"
+        }
+        return "{\"algorithm\":\"BLOCK_LOBPCG_WITH_TILE_BLOCK_JACOBI\",\"predeclaredK\":$K,"+
+            "\"reportedRitzPairs\":${K+1},\"blockSize\":${w.blockSize},\"preconditionerTileSize\":${w.tileSize},"+
+            "\"preconditionerShift\":${jnum(w.preconditionerShift)},\"iterations\":${w.iterations},"+
+            "\"termination\":${jstr(w.termination)},\"ritzResidualCriteriaMetKPlusOne\":${w.ritzResidualCriteriaMetKPlusOne},"+
+            "\"nonzeroEigenvalueRelativeResidualsMetKPlusOne\":${w.nonzeroEigenvalueRelativeResidualsMetKPlusOne},"+
+            "\"nearZeroRitzPairCount\":${w.nearZeroRitzPairCount},"+
+            "\"targetKSubspaceResidualFrobenius\":${jnum(w.targetSubspaceResidualFrobenius)},"+
+            "\"targetKSubspaceGapLowerBound\":${jnum(w.targetSubspaceGapLowerBound)},"+
+            "\"targetKSubspaceResidualToGapRatio\":${jnum(w.targetSubspaceResidualToGapRatio)},"+
+            "\"targetKSubspaceSeparatedByResidualIntervals\":${w.targetSubspaceSeparated},"+
+            "\"rowStencilParityMaximumError\":${jnum(w.rowParityMaximumError)},\"lowestRitzPairs\":$modes,"+
+            "\"gapBelowLambdaK\":${jnum(w.lowerGap)},\"gapAboveLambdaK\":${jnum(w.upperGap)},"+
+            "\"thresholdRelationsForLowestRitzPairs\":$classifications}"
+    }
+    private fun jrank(lines:List<RankLine>)=lines.joinToString(prefix="[",postfix="]"){r->
+        val intervals=r.unresolvedIntervals.joinToString(prefix="[",postfix="]"){x->
+            """{"probe":${x.probeIndex},"ritzIndex":${x.ritzIndex},"lower":${jnum(x.lower)},"upper":${jnum(x.upper)}}"""
+        }
+        "{\"factor\":${jnum(r.factor)},\"threshold\":${jnum(r.threshold)},"+
+            "\"estimatedEigenvaluesBelow\":${jnum(r.below)},\"countConfidence95HalfWidth\":${jnum(r.ci95)},"+
+            "\"effectiveRankEstimate\":${jnum(r.effectiveRank)},\"coarseFineCountDelta\":${jnum(r.delta)},"+
+            "\"straddlingRitzIntervalCount\":${r.straddling},\"unresolvedRitzIntervals\":${intervals},"+
+            "\"unresolvedSpectralEnvelopeFromNearestRitz\":[${jnum(r.envelopeLow)},${jnum(r.envelopeHigh)}],"+
+            "\"status\":${jstr(r.status)}}"
+    }
+
+    private fun jdeflated(d: DeflatedNullspace): String {
+        val candidates = d.additionalCandidates.joinToString(prefix = "[", postfix = "]") { c ->
+            """{"eigenvalue":${jnum(c.eigenvalue)},"absoluteResidual":${jnum(c.residual)},"operatorScaledResidual":${jnum(c.operatorScaledResidual)},"independenceFraction":${jnum(c.independenceFraction)},"status":${jstr(c.status)}}"""
+        }
+        val thresholds = d.slqThresholds.joinToString(prefix = "[", postfix = "]") { r ->
+            """{"factor":${jnum(r.factor)},"threshold":${jnum(r.threshold)},"estimatedAdditionalEigenvaluesBelow":${jnum(r.estimatedAdditionalEigenvaluesBelow)},"confidence95HalfWidth":${jnum(r.confidence95HalfWidth)},"straddlingRitzIntervalCount":${r.straddlingIntervals},"status":${jstr(r.status)}}"""
+        }
+        val fullHChecks = d.deflatedLobpcgFullHChecks.joinToString(prefix = "[", postfix = "]") { c ->
+            """{"eigenvalue":${jnum(c.eigenvalue)},"absoluteResidual":${jnum(c.residual)},"operatorScaledResidual":${jnum(c.operatorScaledResidual)},"independenceFraction":${jnum(c.independenceFraction)},"status":${jstr(c.status)}}"""
+        }
+        val secondFullHChecks = d.secondDeflatedLobpcgFullHChecks.joinToString(prefix = "[", postfix = "]") { c ->
+            """{"eigenvalue":${jnum(c.eigenvalue)},"absoluteResidual":${jnum(c.residual)},"operatorScaledResidual":${jnum(c.operatorScaledResidual)},"independenceFraction":${jnum(c.independenceFraction)},"status":${jstr(c.status)}}"""
+        }
+        val secondSlqThresholds = d.secondDeflatedSlqThresholds.joinToString(prefix = "[", postfix = "]") { r ->
+            """{"factor":${jnum(r.factor)},"threshold":${jnum(r.threshold)},"estimatedAdditionalEigenvaluesBelow":${jnum(r.estimatedAdditionalEigenvaluesBelow)},"confidence95HalfWidth":${jnum(r.confidence95HalfWidth)},"straddlingRitzIntervalCount":${r.straddlingIntervals},"status":${jstr(r.status)}}"""
+        }
+        val thirdFullHChecks = d.thirdDeflatedLobpcgFullHChecks.joinToString(prefix = "[", postfix = "]") { c ->
+            """{"eigenvalue":${jnum(c.eigenvalue)},"absoluteResidual":${jnum(c.residual)},"operatorScaledResidual":${jnum(c.operatorScaledResidual)},"independenceFraction":${jnum(c.independenceFraction)},"status":${jstr(c.status)}}"""
+        }
+        val thirdSlqThresholds = d.thirdDeflatedSlqThresholds.joinToString(prefix = "[", postfix = "]") { r ->
+            """{"factor":${jnum(r.factor)},"threshold":${jnum(r.threshold)},"estimatedAdditionalEigenvaluesBelow":${jnum(r.estimatedAdditionalEigenvaluesBelow)},"confidence95HalfWidth":${jnum(r.confidence95HalfWidth)},"straddlingRitzIntervalCount":${r.straddlingIntervals},"status":${jstr(r.status)}}"""
+        }
+        val fourthFullHChecks = d.fourthDeflatedLobpcgFullHChecks.joinToString(prefix = "[", postfix = "]") { c ->
+            """{"eigenvalue":${jnum(c.eigenvalue)},"absoluteResidual":${jnum(c.residual)},"operatorScaledResidual":${jnum(c.operatorScaledResidual)},"independenceFraction":${jnum(c.independenceFraction)},"status":${jstr(c.status)}}"""
+        }
+        val fourthSlqThresholds = d.fourthDeflatedSlqThresholds.joinToString(prefix = "[", postfix = "]") { r ->
+            """{"factor":${jnum(r.factor)},"threshold":${jnum(r.threshold)},"estimatedAdditionalEigenvaluesBelow":${jnum(r.estimatedAdditionalEigenvaluesBelow)},"confidence95HalfWidth":${jnum(r.confidence95HalfWidth)},"straddlingRitzIntervalCount":${r.straddlingIntervals},"status":${jstr(r.status)}}"""
+        }
+        val fifthFullHChecks = d.fifthDeflatedLobpcgFullHChecks.joinToString(prefix = "[", postfix = "]") { c ->
+            """{"eigenvalue":${jnum(c.eigenvalue)},"absoluteResidual":${jnum(c.residual)},"operatorScaledResidual":${jnum(c.operatorScaledResidual)},"independenceFraction":${jnum(c.independenceFraction)},"status":${jstr(c.status)}}"""
+        }
+        return """{"lockedModeCount":${d.lockedModeCount},"lockedConfirmedLowerBound":${d.lockedConfirmedLowerBound},"additionalConfirmedNearZeroCandidates":${d.additionalConfirmedCount},"additionalBorderlineCandidates":${d.additionalBorderlineCount},"observedCandidateCountLowerBound":${d.candidateCountLowerBound},"observedCandidateCountUpperBound":${d.observedCandidateCountUpperBound},"globalNullityUpperBoundCertified":${d.globalNullityUpperBoundCertified},"k8BoundaryInsideLockedNearZeroCluster":${d.k8BoundaryInsideLockedNearZeroCluster},"maxLockedDiagonalError":${jnum(d.maxLockedDiagonalError)},"maxLockedOffDiagonal":${jnum(d.maxLockedOffDiagonal)},"lockedGramEigenvalueBounds":[${jnum(d.lockedGramMinimumEigenvalue)},${jnum(d.lockedGramMaximumEigenvalue)}],"lockedSubspaceResidualFrobenius":${jnum(d.lockedSubspaceResidualFrobenius)},"projectionIdempotenceRelativeError":${jnum(d.projectionIdempotenceRelativeError)},"projectedSymmetryRelativeError":${jnum(d.projectedSymmetryRelativeError)},"projectedPsdRayleigh":${jnum(d.projectedPsdRayleigh)},"maxDeflatedLanczosBasisLeakage":${jnum(d.maxDeflatedBasisLeakage)},"deflatedComplementLobpcg":${jweak(d.deflatedLobpcg,d.deflatedLobpcgLambdaMax)},"deflatedLobpcgMaximumLockedLeakage":${jnum(d.deflatedLobpcgMaximumLockedLeakage)},"deflatedComplementGramMaximumOffDiagonal":${jnum(d.deflatedComplementGramMaximumOffDiagonal)},"deflatedComplementGramMaximumDiagonalError":${jnum(d.deflatedComplementGramMaximumDiagonalError)},"deflatedLobpcgFullHChecks":$fullHChecks,"deflatedLobpcgConfirmedCount":${d.deflatedLobpcgConfirmedCount},"deflatedLobpcgBorderlineCount":${d.deflatedLobpcgBorderlineCount},"cumulativeLockedModeCount":${d.cumulativeLockedModeCount},"cumulativeLockedGramMaximumOffDiagonal":${jnum(d.cumulativeLockedGramMaximumOffDiagonal)},"cumulativeLockedGramMaximumDiagonalError":${jnum(d.cumulativeLockedGramMaximumDiagonalError)},"cumulativeLockedSubspaceResidualFrobenius":${jnum(d.cumulativeLockedSubspaceResidualFrobenius)},"secondDeflatedComplementLobpcg":${jweak(d.secondDeflatedLobpcg,d.secondDeflatedLobpcgLambdaMax)},"secondDeflatedLobpcgConfirmedCount":${d.secondDeflatedLobpcgConfirmedCount},"secondDeflatedLobpcgBorderlineCount":${d.secondDeflatedLobpcgBorderlineCount},"secondDeflatedLobpcgMaximumLockedLeakage":${jnum(d.secondDeflatedLobpcgMaximumLockedLeakage)},"secondComplementGramMaximumOffDiagonal":${jnum(d.secondComplementGramMaximumOffDiagonal)},"secondComplementGramMaximumDiagonalError":${jnum(d.secondComplementGramMaximumDiagonalError)},"secondDeflatedLobpcgFullHChecks":$secondFullHChecks,"secondDeflatedLanczos":{"probes":${d.secondDeflatedSlqProbes},"steps":${d.secondDeflatedSlqSteps},"maximumLockedBasisLeakage":${jnum(d.secondDeflatedSlqMaximumLockedLeakage)}},"secondDeflatedSlqCrossCheck":$secondSlqThresholds,"thirdCumulativeLockedModeCount":${d.thirdCumulativeLockedModeCount},"thirdCumulativeLockedGramMaximumOffDiagonal":${jnum(d.thirdCumulativeLockedGramMaximumOffDiagonal)},"thirdCumulativeLockedGramMaximumDiagonalError":${jnum(d.thirdCumulativeLockedGramMaximumDiagonalError)},"thirdCumulativeLockedSubspaceResidualFrobenius":${jnum(d.thirdCumulativeLockedSubspaceResidualFrobenius)},"thirdDeflatedComplementLobpcg":${jweak(d.thirdDeflatedLobpcg,d.thirdDeflatedLobpcgLambdaMax)},"thirdDeflatedLobpcgConfirmedCount":${d.thirdDeflatedLobpcgConfirmedCount},"thirdDeflatedLobpcgBorderlineCount":${d.thirdDeflatedLobpcgBorderlineCount},"thirdDeflatedLobpcgMaximumLockedLeakage":${jnum(d.thirdDeflatedLobpcgMaximumLockedLeakage)},"thirdComplementGramMaximumOffDiagonal":${jnum(d.thirdComplementGramMaximumOffDiagonal)},"thirdComplementGramMaximumDiagonalError":${jnum(d.thirdComplementGramMaximumDiagonalError)},"thirdDeflatedLobpcgFullHChecks":$thirdFullHChecks,"fourthCumulativeLockedModeCount":${d.fourthCumulativeLockedModeCount},"fourthCumulativeLockedGramMaximumOffDiagonal":${jnum(d.fourthCumulativeLockedGramMaximumOffDiagonal)},"fourthCumulativeLockedGramMaximumDiagonalError":${jnum(d.fourthCumulativeLockedGramMaximumDiagonalError)},"fourthCumulativeLockedSubspaceResidualFrobenius":${jnum(d.fourthCumulativeLockedSubspaceResidualFrobenius)},"fourthDeflatedComplementLobpcg":${jweak(d.fourthDeflatedLobpcg,d.fourthDeflatedLobpcgLambdaMax)},"fourthDeflatedLobpcgConfirmedCount":${d.fourthDeflatedLobpcgConfirmedCount},"fourthDeflatedLobpcgBorderlineCount":${d.fourthDeflatedLobpcgBorderlineCount},"fourthDeflatedLobpcgMaximumLockedLeakage":${jnum(d.fourthDeflatedLobpcgMaximumLockedLeakage)},"fourthComplementGramMaximumOffDiagonal":${jnum(d.fourthComplementGramMaximumOffDiagonal)},"fourthComplementGramMaximumDiagonalError":${jnum(d.fourthComplementGramMaximumDiagonalError)},"fourthDeflatedLobpcgFullHChecks":$fourthFullHChecks,"fifthCumulativeLockedModeCount":${d.fifthCumulativeLockedModeCount},"fifthCumulativeLockedGramMaximumOffDiagonal":${jnum(d.fifthCumulativeLockedGramMaximumOffDiagonal)},"fifthCumulativeLockedGramMaximumDiagonalError":${jnum(d.fifthCumulativeLockedGramMaximumDiagonalError)},"fifthCumulativeLockedSubspaceResidualFrobenius":${jnum(d.fifthCumulativeLockedSubspaceResidualFrobenius)},"fifthDeflatedComplementLobpcg":${jweak(d.fifthDeflatedLobpcg,d.fifthDeflatedLobpcgLambdaMax)},"fifthDeflatedLobpcgConfirmedCount":${d.fifthDeflatedLobpcgConfirmedCount},"fifthDeflatedLobpcgBorderlineCount":${d.fifthDeflatedLobpcgBorderlineCount},"fifthDeflatedLobpcgMaximumLockedLeakage":${jnum(d.fifthDeflatedLobpcgMaximumLockedLeakage)},"fifthComplementGramMaximumOffDiagonal":${jnum(d.fifthComplementGramMaximumOffDiagonal)},"fifthComplementGramMaximumDiagonalError":${jnum(d.fifthComplementGramMaximumDiagonalError)},"fifthDeflatedLobpcgFullHChecks":$fifthFullHChecks,"fourthDeflatedLanczos":{"probes":${d.fourthDeflatedSlqProbes},"steps":${d.fourthDeflatedSlqSteps},"maximumLockedBasisLeakage":${jnum(d.fourthDeflatedSlqMaximumLockedLeakage)}},"fourthDeflatedSlqCrossCheck":$fourthSlqThresholds,"thirdDeflatedLanczos":{"probes":${d.thirdDeflatedSlqProbes},"steps":${d.thirdDeflatedSlqSteps},"maximumLockedBasisLeakage":${jnum(d.thirdDeflatedSlqMaximumLockedLeakage)}},"thirdDeflatedSlqCrossCheck":$thirdSlqThresholds,"minimumAdditionalRitzValue":${jnum(d.minimumAdditionalRitzValue)},"minimumAdditionalRitzResidual":${jnum(d.minimumAdditionalRitzResidual)},"deflatedLanczos":{"probes":${d.deflatedLanczosProbes},"steps":${d.deflatedLanczosSteps}},"additionalCandidates":$candidates,"deflatedSlqCrossCheck":$thresholds}"""
+    }
+
+    private fun jcg(c:CgResult)=c.history.joinToString(prefix="{\"termination\":${jstr(c.termination)},\"iterations\":${c.history.last().iteration},\"trajectory\":[",postfix="]}"){p->
+        "{\"iteration\":${p.iteration},\"objective\":${jnum(p.objective)},"+
+            "\"objectivePerMeasurement\":${jnum(p.normalizedObjective)},\"gradientNorm\":${jnum(p.gradientNorm)},"+
+            "\"gradientNormPerSqrtMeasurement\":${jnum(p.normalizedGradientNorm)},\"stepSize\":${jnum(p.step)}}"
+    }
+    private fun jangles(a:List<Angles>)=a.joinToString(prefix="[",postfix="]"){
+        "{\"left\":${jstr(it.left)},\"right\":${jstr(it.right)},\"principalAnglesDegrees\":${jarr(it.degrees.asIterable())}}"
+    }
+    private fun jmotion(fields:List<MotionSetup>)=fields.mapIndexed{i,f->
+        "{\"frame\":$i,\"phase\":${jnum(f.phase)},\"columns\":17,\"rows\":13,"+
+            "\"dxPreview\":${jarr(f.dxPreview.map{it.toDouble()})},\"dyPreview\":${jarr(f.dyPreview.map{it.toDouble()})}}"
+    }.joinToString(prefix="[",postfix="]")
+
+    @Test
+    fun `3072 variable ABC spatial motion spectrum and CG diagnostic`() {
+        val fields=sharedFields()
+        val tr=Random(SEED)
+        val truth=DoubleArray(N){tr.nextDouble(-0.8,0.8)}
+        val ir=Random(SEED+1)
+        val initial=DoubleArray(N){ir.nextDouble(-0.2,0.2)}
+        val aFrames=buildFrames(Mode.A_ZERO,fields)
+        val raw=aFrames.map{it.apply(truth)}
+        val models=listOf(
+            SystemModel(Mode.A_ZERO,aFrames,raw),
+            SystemModel(Mode.B_CLAMPED,buildFrames(Mode.B_CLAMPED,fields),raw),
+            SystemModel(Mode.C_INTERIOR,buildFrames(Mode.C_INTERIOR,fields),raw)
+        )
+        assertEquals(3840,models[0].measurements)
+        assertEquals(3840,models[1].measurements)
+        assertEquals(3300,models[2].measurements)
+
+        val pr=Random(SEED+2)
+        val px=DoubleArray(N){pr.nextDouble(-1.0,1.0)}
+        val py=DoubleArray(LR_W*LR_H){pr.nextDouble(-1.0,1.0)}
+        val parity=mutableMapOf<Mode,List<Double>>()
+        for(m in models){
+            val errors=m.frames.indices.map{m.parityError(it,px,py)}
+            assertTrue("${m.mode} frame adjoint errors=$errors",errors.maxOrNull()!!<5e-11)
+            val other=DoubleArray(N){pr.nextDouble(-1.0,1.0)}
+            val hx=m.normal(px); val hy=m.normal(other)
+            val lhs=dot(px,hy); val rhs=dot(hx,other)
+            assertTrue("${m.mode} H symmetry",abs(lhs-rhs)/max(1.0,max(abs(lhs),abs(rhs)))<1e-10)
+            assertTrue("${m.mode} H PSD",dot(px,hx)>=-1e-9)
+            assertTrue("${m.mode} deterministic normal",m.normal(px).contentEquals(hx))
+            parity[m.mode]=errors
+        }
+
+        val ranks=mutableMapOf<Mode,RankResult>()
+        val weaks=mutableMapOf<Mode,Weak>()
+        for(m in models){
+            val rank=rankSweep(m)
+            val weak=blockLobpcgWeakSubspace(m,fields,rank.lambdaMax)
+            assertTrue("${m.mode} finite low eigenvalues",weak.values.all{it.isFinite()})
+            assertTrue("${m.mode} finite Ritz residuals",weak.residuals.all{it.isFinite()})
+            assertTrue("${m.mode} finite relative Ritz residuals",weak.relativeResiduals.all{it.isFinite()})
+            assertTrue("${m.mode} finite operator-scale residuals",weak.operatorScaledResiduals.all{it.isFinite()})
+            assertTrue("${m.mode} operator-scaled Ritz residual criterion",weak.ritzResidualCriteriaMetKPlusOne)
+            assertTrue("${m.mode} residual/gap ratio is not NaN",!weak.targetSubspaceResidualToGapRatio.isNaN())
+            assertTrue("${m.mode} finite eigengaps",weak.lowerGap.isFinite()&&weak.upperGap.isFinite())
+            ranks[m.mode]=rank
+            weaks[m.mode]=weak
+        }
+
+
+        val cModel = models.single { it.mode == Mode.C_INTERIOR }
+        val cWeak = weaks.getValue(Mode.C_INTERIOR)
+        val cDeflated = deflatedNullspaceDiagnostic(
+            cModel, fields, cWeak.vectors, cWeak.values, cWeak.residuals,
+            ranks.getValue(Mode.C_INTERIOR).lambdaMax
+        )
+        assertEquals("C must retain all nine locked Ritz vectors", K + 1, cDeflated.lockedModeCount)
+        assertEquals("All nine C candidates must clear strict residual/scale bounds",
+            K + 1, cDeflated.lockedConfirmedLowerBound)
+        assertTrue("C locked Ritz vectors must be linearly independent",
+            cDeflated.lockedGramMinimumEigenvalue > 0.99)
+        assertTrue("C locked Ritz Gram matrix must remain orthogonal",
+            cDeflated.maxLockedOffDiagonal < 1e-8 && cDeflated.maxLockedDiagonalError < 1e-8)
+        assertTrue("C locked subspace residual must remain finite",
+            cDeflated.lockedSubspaceResidualFrobenius.isFinite())
+        assertTrue("C K=8 boundary must lie inside the nine-mode near-zero cluster",
+            cDeflated.k8BoundaryInsideLockedNearZeroCluster)
+        assertTrue("Deflated projection must be idempotent",
+            cDeflated.projectionIdempotenceRelativeError < 1e-10)
+        assertTrue("P H P must remain symmetric",
+            cDeflated.projectedSymmetryRelativeError < 1e-10)
+        assertTrue("P H P must remain positive semidefinite within tolerance",
+            cDeflated.projectedPsdRayleigh >= -1e-10)
+        assertTrue("C deflated Lanczos must remain orthogonal to locked modes",
+            cDeflated.maxDeflatedBasisLeakage < 1e-8)
+        assertTrue("Deflated block LOBPCG values must be finite",
+            cDeflated.deflatedLobpcg.values.all { it.isFinite() })
+        assertTrue("Deflated block LOBPCG residuals must be finite",
+            cDeflated.deflatedLobpcg.residuals.all { it.isFinite() })
+        assertTrue("Deflated block LOBPCG vectors must remain orthogonal to locked modes",
+            cDeflated.deflatedLobpcgMaximumLockedLeakage < 1e-8)
+        assertTrue("Deflated complement Ritz vectors must remain mutually orthogonal",
+            cDeflated.deflatedComplementGramMaximumOffDiagonal < 1e-8 &&
+                cDeflated.deflatedComplementGramMaximumDiagonalError < 1e-8)
+        assertTrue("Full-H complementary Ritz residual checks must be finite",
+            cDeflated.deflatedLobpcgFullHChecks.all {
+                it.eigenvalue.isFinite() && it.residual.isFinite() &&
+                    it.operatorScaledResidual.isFinite()
+            })
+        assertEquals("C second-stage lock must contain 18 independent candidates",
+            2 * (K + 1), cDeflated.cumulativeLockedModeCount)
+        assertTrue("C cumulative locked Gram matrix must be orthonormal",
+            cDeflated.cumulativeLockedGramMaximumOffDiagonal < 1e-8 &&
+                cDeflated.cumulativeLockedGramMaximumDiagonalError < 1e-8)
+        assertTrue("Second-stage deflated LOBPCG values and residuals must be finite",
+            cDeflated.secondDeflatedLobpcg.values.all { it.isFinite() } &&
+                cDeflated.secondDeflatedLobpcg.residuals.all { it.isFinite() })
+        assertTrue("Second-stage complement must remain orthogonal to the 18 locked modes",
+            cDeflated.secondDeflatedLobpcgMaximumLockedLeakage < 1e-8)
+        assertTrue("Second-stage complement vectors must remain mutually orthogonal",
+            cDeflated.secondComplementGramMaximumOffDiagonal < 1e-8 &&
+                cDeflated.secondComplementGramMaximumDiagonalError < 1e-8)
+        assertTrue("Second-stage full-H residual checks must be finite",
+            cDeflated.secondDeflatedLobpcgFullHChecks.all {
+                it.eigenvalue.isFinite() && it.residual.isFinite() &&
+                    it.operatorScaledResidual.isFinite()
+            })
+        assertTrue("C cumulative locked-subspace residual must be finite",
+            cDeflated.cumulativeLockedSubspaceResidualFrobenius.isFinite())
+        assertTrue("Second-stage SLQ basis must remain orthogonal to all 18 locked modes",
+            cDeflated.secondDeflatedSlqMaximumLockedLeakage < 1e-8)
+        assertEquals("C third-stage lock must contain 27 independent candidates",
+            3 * (K + 1), cDeflated.thirdCumulativeLockedModeCount)
+        assertTrue("C third-stage cumulative Gram matrix must remain orthonormal",
+            cDeflated.thirdCumulativeLockedGramMaximumOffDiagonal < 1e-8 &&
+                cDeflated.thirdCumulativeLockedGramMaximumDiagonalError < 1e-8)
+        assertTrue("C third-stage locked-subspace residual must be finite",
+            cDeflated.thirdCumulativeLockedSubspaceResidualFrobenius.isFinite())
+        assertTrue("Third-stage deflated LOBPCG Ritz values and residuals must be finite",
+            cDeflated.thirdDeflatedLobpcg.values.all { it.isFinite() } &&
+                cDeflated.thirdDeflatedLobpcg.residuals.all { it.isFinite() })
+        assertTrue("Third-stage complement must remain orthogonal to the 27 locked modes",
+            cDeflated.thirdDeflatedLobpcgMaximumLockedLeakage < 1e-8)
+        assertTrue("Third-stage complement vectors must remain mutually orthogonal",
+            cDeflated.thirdComplementGramMaximumOffDiagonal < 1e-8 &&
+                cDeflated.thirdComplementGramMaximumDiagonalError < 1e-8)
+        assertTrue("Third-stage original-H residual checks must be finite",
+            cDeflated.thirdDeflatedLobpcgFullHChecks.all {
+                it.eigenvalue.isFinite() && it.residual.isFinite() &&
+                    it.operatorScaledResidual.isFinite()
+            })
+        assertEquals("C fourth-stage lock must contain 36 independent candidates",
+            4 * (K + 1), cDeflated.fourthCumulativeLockedModeCount)
+        assertTrue("C fourth-stage cumulative Gram matrix must remain orthonormal",
+            cDeflated.fourthCumulativeLockedGramMaximumOffDiagonal < 1e-8 &&
+                cDeflated.fourthCumulativeLockedGramMaximumDiagonalError < 1e-8)
+        assertTrue("C fourth-stage locked-subspace residual must be finite",
+            cDeflated.fourthCumulativeLockedSubspaceResidualFrobenius.isFinite())
+        assertTrue("Fourth-stage deflated LOBPCG Ritz values and residuals must be finite",
+            cDeflated.fourthDeflatedLobpcg.values.all { it.isFinite() } &&
+                cDeflated.fourthDeflatedLobpcg.residuals.all { it.isFinite() })
+        assertTrue("Fourth-stage complement must remain orthogonal to the 36 locked modes",
+            cDeflated.fourthDeflatedLobpcgMaximumLockedLeakage < 1e-8)
+        assertTrue("Fourth-stage complement vectors must remain mutually orthogonal",
+            cDeflated.fourthComplementGramMaximumOffDiagonal < 1e-8 &&
+                cDeflated.fourthComplementGramMaximumDiagonalError < 1e-8)
+        assertTrue("Fourth-stage original-H residual checks must be finite",
+            cDeflated.fourthDeflatedLobpcgFullHChecks.all {
+                it.eigenvalue.isFinite() && it.residual.isFinite() &&
+                    it.operatorScaledResidual.isFinite()
+            })
+        assertTrue("Third-stage SLQ basis must remain orthogonal to all 27 locked modes",
+            cDeflated.thirdDeflatedSlqMaximumLockedLeakage < 1e-8)
+        assertEquals("C fifth-stage lock must contain 45 independent candidates",
+            5 * (K + 1), cDeflated.fifthCumulativeLockedModeCount)
+        assertTrue("C fifth-stage cumulative Gram matrix must remain orthonormal",
+            cDeflated.fifthCumulativeLockedGramMaximumOffDiagonal < 1e-8 &&
+                cDeflated.fifthCumulativeLockedGramMaximumDiagonalError < 1e-8)
+        assertTrue("C fifth-stage locked-subspace residual must be finite",
+            cDeflated.fifthCumulativeLockedSubspaceResidualFrobenius.isFinite())
+        assertTrue("Fifth-stage deflated LOBPCG Ritz values and residuals must be finite",
+            cDeflated.fifthDeflatedLobpcg.values.all { it.isFinite() } &&
+                cDeflated.fifthDeflatedLobpcg.residuals.all { it.isFinite() })
+        assertTrue("Fifth-stage complement must remain orthogonal to the 45 locked modes",
+            cDeflated.fifthDeflatedLobpcgMaximumLockedLeakage < 1e-8)
+        assertTrue("Fifth-stage complement vectors must remain mutually orthogonal",
+            cDeflated.fifthComplementGramMaximumOffDiagonal < 1e-8 &&
+                cDeflated.fifthComplementGramMaximumDiagonalError < 1e-8)
+        assertTrue("Fifth-stage original-H residual checks must be finite",
+            cDeflated.fifthDeflatedLobpcgFullHChecks.all {
+                it.eigenvalue.isFinite() && it.residual.isFinite() &&
+                    it.operatorScaledResidual.isFinite()
+            })
+        assertTrue("Fourth-stage SLQ basis must remain orthogonal to all 36 locked modes",
+            cDeflated.fourthDeflatedSlqMaximumLockedLeakage < 1e-8)
+
+        val cg=mutableMapOf<Mode,CgResult>()
+        for(m in models){
+            val first=runCg(m,initial)
+            val second=runCg(m,initial)
+            assertEquals("${m.mode} deterministic trajectory",first.history,second.history)
+            assertEquals("${m.mode} deterministic termination",first.termination,second.termination)
+            assertTrue("${m.mode} objective decreased",first.history.last().objective<first.history.first().objective)
+            assertTrue("${m.mode} gradient norm decreased",first.history.last().gradientNorm<first.history.first().gradientNorm)
+            assertTrue("${m.mode} objective non-increasing",first.history.zipWithNext().all{(x,y)->
+                y.objective<=x.objective+128.0*Math.ulp(max(1.0,abs(x.objective)))
+            })
+            assertTrue("${m.mode} positive accepted steps",first.history.drop(1).all{it.step>0.0})
+            assertTrue("${m.mode} finite CG trajectory",first.history.all{
+                it.objective.isFinite()&&it.normalizedObjective.isFinite()&&it.gradientNorm.isFinite()&&
+                    it.normalizedGradientNorm.isFinite()&&it.step.isFinite()
+            })
+            cg[m.mode]=first
+        }
+
+        val aSubspaceSeparated = weaks.getValue(Mode.A_ZERO).targetSubspaceSeparated
+        val bSubspaceSeparated = weaks.getValue(Mode.B_CLAMPED).targetSubspaceSeparated
+        val cSubspaceSeparated = weaks.getValue(Mode.C_INTERIOR).targetSubspaceSeparated
+        assertTrue("A K-subspace Ritz intervals must be separated for comparison",aSubspaceSeparated)
+        assertTrue("B K-subspace Ritz intervals must be separated for comparison",bSubspaceSeparated)
+        assertTrue("C K=8 boundary must remain unresolved for this fixture",!cSubspaceSeparated)
+        val angleComparisons = mutableListOf<Angles>()
+        if (aSubspaceSeparated && bSubspaceSeparated) {
+            angleComparisons += principalAngles(
+                weaks.getValue(Mode.A_ZERO).vectors,
+                weaks.getValue(Mode.B_CLAMPED).vectors,
+                "A","B"
+            )
+        }
+        if (aSubspaceSeparated && cSubspaceSeparated) {
+            angleComparisons += principalAngles(
+                weaks.getValue(Mode.A_ZERO).vectors,
+                weaks.getValue(Mode.C_INTERIOR).vectors,
+                "A","C"
+            )
+        }
+        if (bSubspaceSeparated && cSubspaceSeparated) {
+            angleComparisons += principalAngles(
+                weaks.getValue(Mode.B_CLAMPED).vectors,
+                weaks.getValue(Mode.C_INTERIOR).vectors,
+                "B","C"
+            )
+        }
+        val angles = angleComparisons.toList()
+        val anglesStatus = when (angles.size) {
+            3 -> "PROVISIONAL_ALL_THREE_RESIDUAL_SEPARATED_K_SUBSPACES"
+            1 -> "PROVISIONAL_A_B_ONLY_C_WITHHELD_UNRESOLVED_K_CLUSTER"
+            else -> "WITHHELD_INSUFFICIENT_K_SUBSPACE_SEPARATION"
+        }
+        val withheldAngleComparisons = listOf("A-C","B-C").filter { pair ->
+            angles.none { (it.left + "-" + it.right) == pair }
+        }
+        val systemJson=models.joinToString(prefix="[",postfix="]"){m->
+            val w=weaks.getValue(m.mode); val r=ranks.getValue(m.mode); val c=cg.getValue(m.mode)
+            "{\"configuration\":${jstr(m.mode.name)},\"measurements\":${m.measurements},"+
+                "\"adjointRelativeErrors\":${jarr(parity.getValue(m.mode))},\"lambdaMaxEstimate\":${jnum(r.lambdaMax)},"+
+                "\"weakSubspace\":${jweak(w,r.lambdaMax)},\"rankToleranceSweep\":${jrank(r.lines)},\"cg\":${jcg(c)}}"
+        }
+        val json="{\"schema\":\"sr-abc-3072-v1\",\"configuration\":{"+
+            "\"latentWidth\":$HR_W,\"latentHeight\":$HR_H,\"latentVariables\":$N,"+
+            "\"observationWidth\":$LR_W,\"observationHeight\":$LR_H,\"scale\":$SCALE,\"frames\":$FRAMES,"+
+            "\"identityPsf\":[1.0],\"normalOperatorEigenvaluesAreSquaredSingularValues\":true,\"observationSource\":\"A_ZERO_EXTENSION_SHARED_RAW_BURST\","+
+            "\"interiorMask\":\"x=1..30,y=1..22; symmetric forward/residual/adjoint mask\","+
+            "\"weakSubspaceK\":$K,\"lowestEigenSolver\":{\"algorithm\":\"BLOCK_LOBPCG_WITH_TILE_BLOCK_JACOBI\",\"blockSize\":$EIGEN_BLOCK_SIZE,"+
+            "\"maximumIterations\":$EIGEN_MAX_ITERATIONS,\"tileSize\":$PRECONDITIONER_TILE_SIZE,\"preconditionerShiftFactor\":$PRECONDITIONER_SHIFT_FACTOR,"+
+            "\"relativeEigenvalueResidualTolerance\":$EIGEN_RELATIVE_RESIDUAL_TOLERANCE,\"operatorScaleResidualTolerance\":$EIGEN_OPERATOR_SCALE_RESIDUAL_TOLERANCE,"+
+            "\"nearZeroRelativeOperatorThreshold\":$EIGEN_NEAR_ZERO_RELATIVE_OPERATOR_THRESHOLD,\"nearZeroAbsoluteResidualTolerance\":$EIGEN_NEAR_ZERO_ABSOLUTE_RESIDUAL_TOLERANCE},"+
+            "\"slq\":{\"probes\":$SLQ_PROBES,\"coarseSteps\":$SLQ_COARSE,\"fineSteps\":$SLQ_FINE},"+
+            "\"rankToleranceFactors\":${jarr(RANK_FACTORS.asIterable())},\"truthSeed\":$SEED,\"initialEstimateSeed\":${SEED+1},"+
+            "\"motionFieldPhases\":[0.0,0.67,1.34,2.0100000000000002,2.68],\"motionFields\":${jmotion(fields)},"+
+            "\"cg\":{\"maxIterations\":$CG_LIMIT,\"relativeGradientTolerance\":$CG_REL,\"absoluteGradientTolerance\":$CG_ABS}},"+
+            "\"systems\":$systemJson,\"cDeflatedNullspace\":${jdeflated(cDeflated)},\"principalAnglesStatus\":${jstr(anglesStatus)},\"principalAngles\":${jangles(angles)},\"principalAnglesWithheldComparisons\":${withheldAngleComparisons.joinToString(prefix="[",postfix="]"){jstr(it)}},"+
+            "\"rankWarning\":\"SLQ counts remain separate broad-spectrum stochastic estimates, not certified numerical ranks. C has near-zero Ritz pairs but the residual intervals do not separate the predeclared K=8 subspace from the next Ritz pair; C principal-angle comparisons are withheld. A/B principal angles are provisional diagnostics based on residual-separated K-subspaces, not exact rank or subspace certificates. K was fixed before spectral analysis.\"}"
+        val workspace=System.getenv("GITHUB_WORKSPACE")
+        val report=if(!workspace.isNullOrBlank()) File(workspace,"app/build/reports/sr-abc-3072.json")
+            else File("build/reports/sr-abc-3072.json")
+        report.parentFile?.mkdirs()
+        report.writeText(json,Charsets.UTF_8)
+        println("SR_ABC_3072_REPORT_PATH=${report.absolutePath}")
+        println("SR_ABC_3072_JSON=$json")
+        assertTrue("machine-readable report missing",report.isFile&&report.length()>0L)
+    }
+}
