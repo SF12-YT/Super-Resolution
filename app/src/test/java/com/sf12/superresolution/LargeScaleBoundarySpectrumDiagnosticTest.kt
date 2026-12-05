@@ -496,13 +496,15 @@ class LargeScaleBoundarySpectrumDiagnosticTest {
             "\"gapBelowLambdaK\":${jnum(w.lowerGap)},\"gapAboveLambdaK\":${jnum(w.upperGap)}}"
     }
     private fun jrank(lines:List<RankLine>)=lines.joinToString(prefix="[",postfix="]"){r->
-        "{\"factor\":${jnum(r.factor)},\"threshold\":${jnum(r.threshold)},"+
-            "\"estimatedEigenvaluesBelow\":${jnum(r.below)},\"countConfidence95HalfWidth\":${jnum(r.ci95)},"+
-            "\"effectiveRankEstimate\":${jnum(r.effectiveRank)},\"coarseFineCountDelta\":${jnum(r.delta)},"+
-            "\"straddlingRitzIntervalCount\":${r.straddling},\"unresolvedRitzIntervals\":${r.unresolvedIntervals.joinToString(prefix=\"[\",postfix=\"]\"){x->"+
-                "\"{\\\"probe\\\":${x.probeIndex},\\\"ritzIndex\\\":${x.ritzIndex},\\\"lower\\\":${jnum(x.lower)},\\\"upper\\\":${jnum(x.upper)}}\"}},"+
-            "\"unresolvedSpectralEnvelopeFromNearestRitz\":[${jnum(r.envelopeLow)},${jnum(r.envelopeHigh)}],"+
-            "\"status\":${jstr(r.status)}}"
+        val intervals=r.unresolvedIntervals.joinToString(prefix="[",postfix="]"){x->
+            """{"probe":${x.probeIndex},"ritzIndex":${x.ritzIndex},"lower":${jnum(x.lower)},"upper":${jnum(x.upper)}}"""
+        }
+        "{\\"factor\\":${jnum(r.factor)},\\"threshold\\":${jnum(r.threshold)},"+
+            "\\"estimatedEigenvaluesBelow\\":${jnum(r.below)},\\"countConfidence95HalfWidth\\":${jnum(r.ci95)},"+
+            "\\"effectiveRankEstimate\\":${jnum(r.effectiveRank)},\\"coarseFineCountDelta\\":${jnum(r.delta)},"+
+            "\\"straddlingRitzIntervalCount\\":${r.straddling},\\"unresolvedRitzIntervals\\":${intervals},"+
+            "\\"unresolvedSpectralEnvelopeFromNearestRitz\\":[${jnum(r.envelopeLow)},${jnum(r.envelopeHigh)}],"+
+            "\\"status\\":${jstr(r.status)}}"
     }
     private fun jcg(c:CgResult)=c.history.joinToString(prefix="{\"termination\":${jstr(c.termination)},\"iterations\":${c.history.last().iteration},\"trajectory\":[",postfix="]}"){p->
         "{\"iteration\":${p.iteration},\"objective\":${jnum(p.objective)},"+
