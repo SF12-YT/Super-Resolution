@@ -1140,8 +1140,8 @@ class LargeScaleBoundarySpectrumDiagnosticTest {
         // Lock the original nine plus the nine independently verified
         // complementary candidates, then search the remaining space again.
         val cumulativeLocked = ArrayList<DoubleArray>(2 * (K + 1)).apply {
-            addAll(locked)
-            addAll(deflatedLobpcg.vectors)
+            addAll(locked.toList())
+            addAll(deflatedLobpcg.vectors.toList())
         }.toTypedArray()
         val cumulativeGram = Array(cumulativeLocked.size) { i ->
             DoubleArray(cumulativeLocked.size) { j -> dot(cumulativeLocked[i], cumulativeLocked[j]) }
