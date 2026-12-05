@@ -373,13 +373,183 @@ class LargeScaleBoundarySpectrumDiagnosticTest {
         val weights: DoubleArray
     )
 
-private data class StructuralRankCheck(
+private data class ModularPrimeRank(
+        val prime: Long,
+        val rank: Int,
+        val dimension: Int,
+        val nonzeroEntries: Int,
+        val eliminationUpdates: Long
+    )
+
+    private data class ModularRankCertificate(
+        val minorDimension: Int,
+        val minorNonzeroEntries: Int,
+        val primeResults: List<ModularPrimeRank>,
+        val exactRankLowerBound: Int,
+        val exactRankCertified: Boolean
+    )
+
+    private data class StructuralRankCheck(
         val rows: Int, val columns: Int, val nonzeroEntries: Int, val zeroColumns: Int,
         val structuralRank: Int, val structuralNullityLowerBound: Int,
         val minimumVertexCoverRows: Int, val minimumVertexCoverColumns: Int,
         val minimumVertexCoverSize: Int, val vertexCoverCoversEveryEdge: Boolean,
-        val sparseNormalParityMaximumRelativeError: Double
+        val sparseNormalParityMaximumRelativeError: Double,
+        val modularRankCertificate: ModularRankCertificate
     )
+
+    private fun modularPower(base: Long, exponent: Long, prime: Long): Long {
+        var value = base % prime
+        var power = exponent
+        var result = 1L
+        while (power > 0L) {
+            if ((power and 1L) != 0L) result = (result * value) % prime
+            value = (value * value) % prime
+            power = power ushr 1
+        }
+        return result
+    }
+
+    /**
+     * Maps the exact finite-binary64 value into an odd prime field.
+     * Every finite Double is sign * significand * 2^exponent, so its only
+     * denominator is a power of two and is invertible modulo either prime.
+     */
+    private fun exactDoubleResidue(value: Double, prime: Long): Long {
+        require(value.isFinite())
+        if (value == 0.0) return 0L
+        val bits = java.lang.Double.doubleToRawLongBits(value)
+        val exponentBits = ((bits ushr 52) and 0x7ffL).toInt()
+        check(exponentBits != 0x7ff) { "Non-finite coefficient in modular rank matrix" }
+        val fraction = bits and 0x000fffffffffffffL
+        val significand = if (exponentBits == 0) fraction else (1L shl 52) or fraction
+        val exponent2 = if (exponentBits == 0) -1074 else exponentBits - 1075
+        var residue = significand % prime
+        val powerOfTwoExponent = if (exponent2 >= 0) {
+            exponent2.toLong()
+        } else {
+            prime - 1L + exponent2.toLong()
+        }
+        residue = (residue * modularPower(2L, powerOfTwoExponent, prime)) % prime
+        if (bits < 0L) residue = (prime - residue) % prime
+        return residue
+    }
+
+    /**
+     * Computes the rank of the maximum-matching square minor over GF(prime).
+     * A full-rank result proves that minor's exact dyadic-rational determinant
+     * is nonzero; the structural matching/cover then supplies the matching
+     * upper bound for the complete measurement matrix.
+     */
+    private fun modularRankOfMatchedMinor(
+        rows: List<MeasurementRow>,
+        matchedRows: IntArray,
+        matchedColumns: IntArray,
+        columnCount: Int,
+        prime: Long
+    ): ModularPrimeRank {
+        require(matchedRows.size == matchedColumns.size)
+        val n = matchedRows.size
+        val columnToMinor = IntArray(columnCount) { -1 }
+        for (minorColumn in matchedColumns.indices) {
+            val sourceColumn = matchedColumns[minorColumn]
+            require(sourceColumn in 0 until columnCount && columnToMinor[sourceColumn] == -1)
+            columnToMinor[sourceColumn] = minorColumn
+        }
+
+        val matrixRows = Array(n) { java.util.TreeMap<Int, Long>() }
+        val columnRows = Array(n) { java.util.TreeSet<Int>() }
+        var initialNonzeroEntries = 0
+        for (minorRow in 0 until n) {
+            val sourceRow = rows[matchedRows[minorRow]]
+            for (entry in sourceRow.indices.indices) {
+                val minorColumn = columnToMinor[sourceRow.indices[entry]]
+                if (minorColumn < 0) continue
+                val residue = exactDoubleResidue(sourceRow.weights[entry], prime)
+                if (residue != 0L) {
+                    check(matrixRows[minorRow].put(minorColumn, residue) == null)
+                    columnRows[minorColumn].add(minorRow)
+                    initialNonzeroEntries++
+                }
+            }
+        }
+
+        var rank = 0
+        var eliminationUpdates = 0L
+        for (column in 0 until n) {
+            var pivotRow = -1
+            var bestDegree = Int.MAX_VALUE
+            for (candidate in columnRows[column].tailSet(column)) {
+                val degree = matrixRows[candidate].size
+                if (degree < bestDegree) {
+                    bestDegree = degree
+                    pivotRow = candidate
+                }
+            }
+            if (pivotRow < 0) break
+
+            if (pivotRow != column) {
+                val currentColumns = matrixRows[column].keys.toList()
+                val pivotColumns = matrixRows[pivotRow].keys.toList()
+                for (sourceColumn in currentColumns) columnRows[sourceColumn].remove(column)
+                for (sourceColumn in pivotColumns) columnRows[sourceColumn].remove(pivotRow)
+                for (sourceColumn in currentColumns) columnRows[sourceColumn].add(pivotRow)
+                for (sourceColumn in pivotColumns) columnRows[sourceColumn].add(column)
+                val temporary = matrixRows[column]
+                matrixRows[column] = matrixRows[pivotRow]
+                matrixRows[pivotRow] = temporary
+            }
+
+            val pivotValue = matrixRows[column][column]
+                ?: error("Modular pivot missing at column $column for prime $prime")
+            val pivotInverse = modularPower(pivotValue, prime - 2L, prime)
+            val pivotEntries = matrixRows[column].entries
+                .filter { it.key > column }
+                .map { it.key to it.value }
+            val targetRows = columnRows[column].tailSet(column + 1).toList()
+            for (targetRow in targetRows) {
+                val coefficient = matrixRows[targetRow].remove(column) ?: continue
+                columnRows[column].remove(targetRow)
+                val factor = (coefficient * pivotInverse) % prime
+                for ((targetColumn, pivotEntry) in pivotEntries) {
+                    val oldValue = matrixRows[targetRow][targetColumn] ?: 0L
+                    val product = (factor * pivotEntry) % prime
+                    val newValue = if (oldValue >= product) {
+                        oldValue - product
+                    } else {
+                        oldValue + prime - product
+                    }
+                    eliminationUpdates++
+                    when {
+                        newValue == 0L -> if (oldValue != 0L) {
+                            matrixRows[targetRow].remove(targetColumn)
+                            columnRows[targetColumn].remove(targetRow)
+                        }
+                        oldValue == 0L -> {
+                            matrixRows[targetRow][targetColumn] = newValue
+                            columnRows[targetColumn].add(targetRow)
+                        }
+                        else -> matrixRows[targetRow][targetColumn] = newValue
+                    }
+                }
+            }
+
+            for (pivotColumn in matrixRows[column].keys.toList()) {
+                columnRows[pivotColumn].remove(column)
+            }
+            matrixRows[column].clear()
+            columnRows[column].clear()
+            rank++
+        }
+
+        return ModularPrimeRank(
+            prime = prime,
+            rank = rank,
+            dimension = n,
+            nonzeroEntries = initialNonzeroEntries,
+            eliminationUpdates = eliminationUpdates
+        )
+    }
 
     /** Deterministic maximum matching plus a Konig minimum-vertex-cover certificate. */
     private fun structuralRankCheck(
@@ -496,6 +666,34 @@ private data class StructuralRankCheck(
             "Matching/vertex-cover certificate failed: matching=$matchingSize cover=$coverSize"
         }
 
+        val matchedRows = IntArray(matchingSize)
+        val matchedColumns = IntArray(matchingSize)
+        var matchedIndex = 0
+        for (rowIndex in 0 until rowCount) {
+            if (pairLeft[rowIndex] >= 0) {
+                matchedRows[matchedIndex] = rowIndex
+                matchedColumns[matchedIndex] = pairLeft[rowIndex]
+                matchedIndex++
+            }
+        }
+        check(matchedIndex == matchingSize)
+        val modularPrimeResults = listOf(
+            modularRankOfMatchedMinor(rows, matchedRows, matchedColumns, columnCount, 2147483647L),
+            modularRankOfMatchedMinor(rows, matchedRows, matchedColumns, columnCount, 1000000007L)
+        )
+        val exactRankLowerBound = modularPrimeResults.maxOf { it.rank }
+        val modularRankCertificate = ModularRankCertificate(
+            minorDimension = matchingSize,
+            minorNonzeroEntries = modularPrimeResults.first().nonzeroEntries,
+            primeResults = modularPrimeResults,
+            exactRankLowerBound = exactRankLowerBound,
+            exactRankCertified = exactRankLowerBound == matchingSize
+        )
+        check(modularRankCertificate.exactRankCertified) {
+            "Matched-minor modular rank did not reach the structural ceiling: " +
+                "rankLowerBound=$exactRankLowerBound structuralRank=$matchingSize"
+        }
+
         // Compare sparse A^T A assembled from measurement stencils with the
         // independent frame-forward/adjoint matrix-free implementation.
         var maximumNormalParityError = 0.0
@@ -524,7 +722,8 @@ private data class StructuralRankCheck(
             structuralNullityLowerBound=columnCount-matchingSize,
             minimumVertexCoverRows=coverRows, minimumVertexCoverColumns=coverColumns,
             minimumVertexCoverSize=coverSize, vertexCoverCoversEveryEdge=coversEveryEdge,
-            sparseNormalParityMaximumRelativeError=maximumNormalParityError
+            sparseNormalParityMaximumRelativeError=maximumNormalParityError,
+            modularRankCertificate=modularRankCertificate
         )
     }
 
@@ -2206,8 +2405,14 @@ private data class Combined54Check(
             "\"status\":${jstr(r.status)}}"
     }
 
-private fun jstructuralRank(s: StructuralRankCheck): String =
-    """{"rows":${s.rows},"columns":${s.columns},"nonzeroEntries":${s.nonzeroEntries},"zeroColumns":${s.zeroColumns},"structuralRankUpperBoundOnNumericRank":${s.structuralRank},"structuralNullityLowerBound":${s.structuralNullityLowerBound},"maximumMatchingCardinality":${s.structuralRank},"minimumVertexCoverRows":${s.minimumVertexCoverRows},"minimumVertexCoverColumns":${s.minimumVertexCoverColumns},"minimumVertexCoverSize":${s.minimumVertexCoverSize},"vertexCoverCoversEveryEdge":${s.vertexCoverCoversEveryEdge},"sparseAtAParityMaximumRelativeError":${jnum(s.sparseNormalParityMaximumRelativeError)},"interpretation":"Maximum matching and equal-size minimum vertex cover certify the structural rank of the exact nonzero pattern. Numeric rank cannot exceed structural rank, so this yields a nullity lower bound, not exact numeric rank or a nullspace basis."}"""
+private fun jstructuralRank(s: StructuralRankCheck): String {
+    val primeResults = s.modularRankCertificate.primeResults.joinToString(
+        prefix = "[", postfix = "]"
+    ) { r ->
+        """{"prime":${r.prime},"rank":${r.rank},"dimension":${r.dimension},"nonzeroEntries":${r.nonzeroEntries},"eliminationUpdates":${r.eliminationUpdates},"fullRank":${r.rank == r.dimension}}"""
+    }
+    return """{"rows":${s.rows},"columns":${s.columns},"nonzeroEntries":${s.nonzeroEntries},"zeroColumns":${s.zeroColumns},"structuralRankUpperBoundOnNumericRank":${s.structuralRank},"structuralNullityLowerBound":${s.structuralNullityLowerBound},"maximumMatchingCardinality":${s.structuralRank},"minimumVertexCoverRows":${s.minimumVertexCoverRows},"minimumVertexCoverColumns":${s.minimumVertexCoverColumns},"minimumVertexCoverSize":${s.minimumVertexCoverSize},"vertexCoverCoversEveryEdge":${s.vertexCoverCoversEveryEdge},"sparseAtAParityMaximumRelativeError":${jnum(s.sparseNormalParityMaximumRelativeError)},"matchedMinorModularRankCertificate":{"minorDimension":${s.modularRankCertificate.minorDimension},"minorNonzeroEntries":${s.modularRankCertificate.minorNonzeroEntries},"primeResults":$primeResults,"exactRankLowerBound":${s.modularRankCertificate.exactRankLowerBound},"exactRankCertifiedAgainstStructuralUpperBound":${s.modularRankCertificate.exactRankCertified},"coefficientInterpretation":"Each finite binary64 stencil coefficient is treated as its exact dyadic rational. Its denominator is a power of two, hence invertible in either listed odd prime field. Full rank of the matched square minor over a prime field proves its exact rational determinant is nonzero; together with the structural upper bound this certifies the exact algebraic rank of the assembled coefficient matrix, not a tolerance-based effective rank."},"interpretation":"Maximum matching and equal-size minimum vertex cover certify the structural rank ceiling. The modular matched-minor check proves that the ceiling is attained by the represented binary64 coefficients."}"""
+}
 
 private fun jcombined54(d: Combined54Check): String {
         val checks = d.nextComplementFullHChecks.joinToString(prefix = "[", postfix = "]") { c ->
@@ -2346,6 +2551,16 @@ private fun jcombined54(d: Combined54Check): String {
         assertTrue("C sparse structure must contain nonzero and zero columns",
             cDeflated.structuralRankCheck.nonzeroEntries > 0 &&
                 cDeflated.structuralRankCheck.zeroColumns in 1 until N)
+        assertEquals("C matched minor dimension must equal structural rank",
+            cDeflated.structuralRankCheck.structuralRank,
+            cDeflated.structuralRankCheck.modularRankCertificate.minorDimension)
+        assertTrue("C modular rank must certify the structural ceiling over two odd primes",
+            cDeflated.structuralRankCheck.modularRankCertificate.exactRankCertified &&
+                cDeflated.structuralRankCheck.modularRankCertificate.primeResults.size == 2 &&
+                cDeflated.structuralRankCheck.modularRankCertificate.primeResults.all {
+                    it.rank == it.dimension && it.dimension ==
+                        cDeflated.structuralRankCheck.structuralRank
+                })
         assertTrue("Deflated projection must be idempotent",
             cDeflated.projectionIdempotenceRelativeError < 1e-10)
         assertTrue("P H P must remain symmetric",
@@ -2545,7 +2760,7 @@ private fun jcombined54(d: Combined54Check): String {
                 "\"adjointRelativeErrors\":${jarr(parity.getValue(m.mode))},\"lambdaMaxEstimate\":${jnum(r.lambdaMax)},"+
                 "\"weakSubspace\":${jweak(w,r.lambdaMax)},\"rankToleranceSweep\":${jrank(r.lines)},\"cg\":${jcg(c)}}"
         }
-        val json="{\"schema\":\"sr-abc-3072-v1\",\"configuration\":{"+
+        val json="{\"schema\":\"sr-abc-3072-v2\",\"configuration\":{"+
             "\"latentWidth\":$HR_W,\"latentHeight\":$HR_H,\"latentVariables\":$N,"+
             "\"observationWidth\":$LR_W,\"observationHeight\":$LR_H,\"scale\":$SCALE,\"frames\":$FRAMES,"+
             "\"identityPsf\":[1.0],\"normalOperatorEigenvaluesAreSquaredSingularValues\":true,\"observationSource\":\"A_ZERO_EXTENSION_SHARED_RAW_BURST\","+
@@ -2559,7 +2774,7 @@ private fun jcombined54(d: Combined54Check): String {
             "\"motionFieldPhases\":[0.0,0.67,1.34,2.0100000000000002,2.68],\"motionFields\":${jmotion(fields)},"+
             "\"cg\":{\"maxIterations\":$CG_LIMIT,\"relativeGradientTolerance\":$CG_REL,\"absoluteGradientTolerance\":$CG_ABS}},"+
             "\"systems\":$systemJson,\"cDeflatedNullspace\":${jdeflated(cDeflated)},\"principalAnglesStatus\":${jstr(anglesStatus)},\"principalAngles\":${jangles(angles)},\"principalAnglesWithheldComparisons\":${withheldAngleComparisons.joinToString(prefix="[",postfix="]"){jstr(it)}},"+
-            "\"rankWarning\":\"SLQ counts remain separate broad-spectrum stochastic estimates, not certified numerical ranks. C has near-zero Ritz pairs but the residual intervals do not separate the predeclared K=8 subspace from the next Ritz pair; C principal-angle comparisons are withheld. A/B principal angles are provisional diagnostics based on residual-separated K-subspaces, not exact rank or subspace certificates. K was fixed before spectral analysis.\"}"
+            "\"rankWarning\":\"SLQ counts remain separate broad-spectrum stochastic estimates, not tolerance-based effective ranks. C exact algebraic rank for the assembled binary64-coefficient stencil matrix is certified by a full-rank matched minor over two odd prime fields together with the structural upper bound; this does not imply a well-conditioned inverse. The predeclared K=8 spectral boundary remains unresolved and C principal-angle comparisons are withheld. A/B principal angles remain provisional diagnostics based on residual-separated K-subspaces, not exact subspace certificates. K was fixed before spectral analysis.\"}"
         val workspace=System.getenv("GITHUB_WORKSPACE")
         val report=if(!workspace.isNullOrBlank()) File(workspace,"app/build/reports/sr-abc-3072.json")
             else File("build/reports/sr-abc-3072.json")
