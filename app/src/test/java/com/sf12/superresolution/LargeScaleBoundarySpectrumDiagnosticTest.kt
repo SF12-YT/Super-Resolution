@@ -975,6 +975,18 @@ class LargeScaleBoundarySpectrumDiagnosticTest {
         val deflatedComplementGramMaximumOffDiagonal: Double,
         val deflatedComplementGramMaximumDiagonalError: Double,
         val deflatedLobpcgFullHChecks: List<DeflatedCandidate>,
+        val cumulativeLockedModeCount: Int,
+        val cumulativeLockedGramMaximumOffDiagonal: Double,
+        val cumulativeLockedGramMaximumDiagonalError: Double,
+        val cumulativeLockedSubspaceResidualFrobenius: Double,
+        val secondDeflatedLobpcg: Weak,
+        val secondDeflatedLobpcgLambdaMax: Double,
+        val secondDeflatedLobpcgConfirmedCount: Int,
+        val secondDeflatedLobpcgBorderlineCount: Int,
+        val secondDeflatedLobpcgMaximumLockedLeakage: Double,
+        val secondComplementGramMaximumOffDiagonal: Double,
+        val secondComplementGramMaximumDiagonalError: Double,
+        val secondDeflatedLobpcgFullHChecks: List<DeflatedCandidate>,
         val additionalCandidates: List<DeflatedCandidate>,
         val slqThresholds: List<DeflatedThresholdLine>
     )
@@ -1125,6 +1137,86 @@ class LargeScaleBoundarySpectrumDiagnosticTest {
         val deflatedLobpcgBorderline =
             deflatedLobpcgFullHChecks.count { it.status == "BORDERLINE_ADDITIONAL_CANDIDATE" }
 
+        // Lock the original nine plus the nine independently verified
+        // complementary candidates, then search the remaining space again.
+        val cumulativeLocked = ArrayList<DoubleArray>(2 * (K + 1)).apply {
+            addAll(locked)
+            addAll(deflatedLobpcg.vectors)
+        }.toTypedArray()
+        val cumulativeGram = Array(cumulativeLocked.size) { i ->
+            DoubleArray(cumulativeLocked.size) { j -> dot(cumulativeLocked[i], cumulativeLocked[j]) }
+        }
+        var cumulativeGramMaxOffDiagonal = 0.0
+        var cumulativeGramMaxDiagonalError = 0.0
+        for (i in cumulativeLocked.indices) for (j in cumulativeLocked.indices) {
+            if (i == j) cumulativeGramMaxDiagonalError =
+                max(cumulativeGramMaxDiagonalError, abs(cumulativeGram[i][j] - 1.0))
+            else cumulativeGramMaxOffDiagonal =
+                max(cumulativeGramMaxOffDiagonal, abs(cumulativeGram[i][j]))
+        }
+        val cumulativeH = Array(cumulativeLocked.size) { model.normal(cumulativeLocked[it]) }
+        var cumulativeSubspaceResidualSquared = 0.0
+        for (column in cumulativeLocked.indices) {
+            val residual = cumulativeH[column].copyOf()
+            for (row in cumulativeLocked.indices) {
+                axpy(residual, -dot(cumulativeLocked[row], cumulativeH[column]), cumulativeLocked[row])
+            }
+            val residualNorm = norm(residual)
+            cumulativeSubspaceResidualSquared += residualNorm * residualNorm
+        }
+        val cumulativeSubspaceResidual = sqrt(cumulativeSubspaceResidualSquared)
+
+        val secondDeflatedLobpcg = blockLobpcgWeakSubspace(
+            model = model,
+            fields = fields,
+            lambdaMaxEstimate = lambdaMaxEstimate,
+            lockedVectors = cumulativeLocked,
+            seedSalt = 9701
+        )
+        val secondDeflatedLeakage = secondDeflatedLobpcg.vectors.maxOf { vector ->
+            cumulativeLocked.maxOf { lockedVector -> abs(dot(vector, lockedVector)) }
+        }
+        val secondComplementGram = Array(K + 1) { i ->
+            DoubleArray(K + 1) { j ->
+                dot(secondDeflatedLobpcg.vectors[i], secondDeflatedLobpcg.vectors[j])
+            }
+        }
+        var secondGramMaxOffDiagonal = 0.0
+        var secondGramMaxDiagonalError = 0.0
+        for (i in 0..K) for (j in 0..K) {
+            if (i == j) secondGramMaxDiagonalError =
+                max(secondGramMaxDiagonalError, abs(secondComplementGram[i][j] - 1.0))
+            else secondGramMaxOffDiagonal =
+                max(secondGramMaxOffDiagonal, abs(secondComplementGram[i][j]))
+        }
+        val secondDeflatedFullHChecks = secondDeflatedLobpcg.vectors.map { vector ->
+            val fullNormal = model.normal(vector)
+            val fullEigenvalue = dot(vector, fullNormal)
+            val fullResidual = norm(DoubleArray(N) { i ->
+                fullNormal[i] - fullEigenvalue * vector[i]
+            })
+            val fullScaledResidual = fullResidual / max(1e-30, lambdaMaxEstimate)
+            val fullLower = fullEigenvalue - fullResidual
+            val fullUpper = fullEigenvalue + fullResidual
+            val status = when {
+                fullUpper <= threshold &&
+                    fullResidual <= EIGEN_NEAR_ZERO_ABSOLUTE_RESIDUAL_TOLERANCE &&
+                    fullScaledResidual <= EIGEN_OPERATOR_SCALE_RESIDUAL_TOLERANCE ->
+                    "CONFIRMED_ADDITIONAL_NEAR_ZERO"
+                fullLower <= threshold && fullScaledResidual <= 1e-6 ->
+                    "BORDERLINE_ADDITIONAL_CANDIDATE"
+                else -> "ABOVE_NEAR_ZERO_ENVELOPE"
+            }
+            DeflatedCandidate(
+                fullEigenvalue, fullResidual, fullScaledResidual,
+                norm(projectOut(vector, cumulativeLocked)) / max(1e-30, norm(vector)), status
+            )
+        }
+        val secondDeflatedConfirmed =
+            secondDeflatedFullHChecks.count { it.status == "CONFIRMED_ADDITIONAL_NEAR_ZERO" }
+        val secondDeflatedBorderline =
+            secondDeflatedFullHChecks.count { it.status == "BORDERLINE_ADDITIONAL_CANDIDATE" }
+
         val probeCount = 8
         val lanczosSteps = 96
         val acceptedVectors = ArrayList<DoubleArray>()
@@ -1198,8 +1290,9 @@ class LargeScaleBoundarySpectrumDiagnosticTest {
 
         // The candidate bracket uses the separate locked LOBPCG solve.
         // Deflated Lanczos remains an independent broad-spectrum cross-check.
-        val candidateLower = lockedConfirmed + deflatedLobpcgConfirmed
-        val candidateUpper = candidateLower + lockedBorderline + deflatedLobpcgBorderline
+        val candidateLower = lockedConfirmed + deflatedLobpcgConfirmed + secondDeflatedConfirmed
+        val candidateUpper = candidateLower + lockedBorderline +
+            deflatedLobpcgBorderline + secondDeflatedBorderline
         val minimumAdditionalIndex = deflatedLobpcg.values.indices.minByOrNull {
             deflatedLobpcg.values[it]
         }
@@ -1226,8 +1319,9 @@ class LargeScaleBoundarySpectrumDiagnosticTest {
         return DeflatedNullspace(
             lockedModeCount = locked.size,
             lockedConfirmedLowerBound = lockedConfirmed,
-            additionalConfirmedCount = deflatedLobpcgConfirmed,
-            additionalBorderlineCount = lockedBorderline + deflatedLobpcgBorderline,
+            additionalConfirmedCount = deflatedLobpcgConfirmed + secondDeflatedConfirmed,
+            additionalBorderlineCount = lockedBorderline +
+                deflatedLobpcgBorderline + secondDeflatedBorderline,
             candidateCountLowerBound = candidateLower,
             observedCandidateCountUpperBound = candidateUpper,
             globalNullityUpperBoundCertified = false,
@@ -1255,6 +1349,18 @@ class LargeScaleBoundarySpectrumDiagnosticTest {
             deflatedComplementGramMaximumOffDiagonal = complementGramMaxOffDiagonal,
             deflatedComplementGramMaximumDiagonalError = complementGramMaxDiagonalError,
             deflatedLobpcgFullHChecks = deflatedLobpcgFullHChecks,
+            cumulativeLockedModeCount = cumulativeLocked.size,
+            cumulativeLockedGramMaximumOffDiagonal = cumulativeGramMaxOffDiagonal,
+            cumulativeLockedGramMaximumDiagonalError = cumulativeGramMaxDiagonalError,
+            cumulativeLockedSubspaceResidualFrobenius = cumulativeSubspaceResidual,
+            secondDeflatedLobpcg = secondDeflatedLobpcg,
+            secondDeflatedLobpcgLambdaMax = lambdaMaxEstimate,
+            secondDeflatedLobpcgConfirmedCount = secondDeflatedConfirmed,
+            secondDeflatedLobpcgBorderlineCount = secondDeflatedBorderline,
+            secondDeflatedLobpcgMaximumLockedLeakage = secondDeflatedLeakage,
+            secondComplementGramMaximumOffDiagonal = secondGramMaxOffDiagonal,
+            secondComplementGramMaximumDiagonalError = secondGramMaxDiagonalError,
+            secondDeflatedLobpcgFullHChecks = secondDeflatedFullHChecks,
             additionalCandidates = additional,
             slqThresholds = slqLines
         )
@@ -1333,7 +1439,10 @@ class LargeScaleBoundarySpectrumDiagnosticTest {
         val fullHChecks = d.deflatedLobpcgFullHChecks.joinToString(prefix = "[", postfix = "]") { c ->
             """{"eigenvalue":${jnum(c.eigenvalue)},"absoluteResidual":${jnum(c.residual)},"operatorScaledResidual":${jnum(c.operatorScaledResidual)},"independenceFraction":${jnum(c.independenceFraction)},"status":${jstr(c.status)}}"""
         }
-        return """{"lockedModeCount":${d.lockedModeCount},"lockedConfirmedLowerBound":${d.lockedConfirmedLowerBound},"additionalConfirmedNearZeroCandidates":${d.additionalConfirmedCount},"additionalBorderlineCandidates":${d.additionalBorderlineCount},"observedCandidateCountLowerBound":${d.candidateCountLowerBound},"observedCandidateCountUpperBound":${d.observedCandidateCountUpperBound},"globalNullityUpperBoundCertified":${d.globalNullityUpperBoundCertified},"k8BoundaryInsideLockedNearZeroCluster":${d.k8BoundaryInsideLockedNearZeroCluster},"maxLockedDiagonalError":${jnum(d.maxLockedDiagonalError)},"maxLockedOffDiagonal":${jnum(d.maxLockedOffDiagonal)},"lockedGramEigenvalueBounds":[${jnum(d.lockedGramMinimumEigenvalue)},${jnum(d.lockedGramMaximumEigenvalue)}],"lockedSubspaceResidualFrobenius":${jnum(d.lockedSubspaceResidualFrobenius)},"projectionIdempotenceRelativeError":${jnum(d.projectionIdempotenceRelativeError)},"projectedSymmetryRelativeError":${jnum(d.projectedSymmetryRelativeError)},"projectedPsdRayleigh":${jnum(d.projectedPsdRayleigh)},"maxDeflatedLanczosBasisLeakage":${jnum(d.maxDeflatedBasisLeakage)},"deflatedComplementLobpcg":${jweak(d.deflatedLobpcg,d.deflatedLobpcgLambdaMax)},"deflatedLobpcgMaximumLockedLeakage":${jnum(d.deflatedLobpcgMaximumLockedLeakage)},"deflatedComplementGramMaximumOffDiagonal":${jnum(d.deflatedComplementGramMaximumOffDiagonal)},"deflatedComplementGramMaximumDiagonalError":${jnum(d.deflatedComplementGramMaximumDiagonalError)},"deflatedLobpcgFullHChecks":$fullHChecks,"deflatedLobpcgConfirmedCount":${d.deflatedLobpcgConfirmedCount},"deflatedLobpcgBorderlineCount":${d.deflatedLobpcgBorderlineCount},"minimumAdditionalRitzValue":${jnum(d.minimumAdditionalRitzValue)},"minimumAdditionalRitzResidual":${jnum(d.minimumAdditionalRitzResidual)},"deflatedLanczos":{"probes":${d.deflatedLanczosProbes},"steps":${d.deflatedLanczosSteps}},"additionalCandidates":$candidates,"deflatedSlqCrossCheck":$thresholds}"""
+        val secondFullHChecks = d.secondDeflatedLobpcgFullHChecks.joinToString(prefix = "[", postfix = "]") { c ->
+            """{"eigenvalue":${jnum(c.eigenvalue)},"absoluteResidual":${jnum(c.residual)},"operatorScaledResidual":${jnum(c.operatorScaledResidual)},"independenceFraction":${jnum(c.independenceFraction)},"status":${jstr(c.status)}}"""
+        }
+        return """{"lockedModeCount":${d.lockedModeCount},"lockedConfirmedLowerBound":${d.lockedConfirmedLowerBound},"additionalConfirmedNearZeroCandidates":${d.additionalConfirmedCount},"additionalBorderlineCandidates":${d.additionalBorderlineCount},"observedCandidateCountLowerBound":${d.candidateCountLowerBound},"observedCandidateCountUpperBound":${d.observedCandidateCountUpperBound},"globalNullityUpperBoundCertified":${d.globalNullityUpperBoundCertified},"k8BoundaryInsideLockedNearZeroCluster":${d.k8BoundaryInsideLockedNearZeroCluster},"maxLockedDiagonalError":${jnum(d.maxLockedDiagonalError)},"maxLockedOffDiagonal":${jnum(d.maxLockedOffDiagonal)},"lockedGramEigenvalueBounds":[${jnum(d.lockedGramMinimumEigenvalue)},${jnum(d.lockedGramMaximumEigenvalue)}],"lockedSubspaceResidualFrobenius":${jnum(d.lockedSubspaceResidualFrobenius)},"projectionIdempotenceRelativeError":${jnum(d.projectionIdempotenceRelativeError)},"projectedSymmetryRelativeError":${jnum(d.projectedSymmetryRelativeError)},"projectedPsdRayleigh":${jnum(d.projectedPsdRayleigh)},"maxDeflatedLanczosBasisLeakage":${jnum(d.maxDeflatedBasisLeakage)},"deflatedComplementLobpcg":${jweak(d.deflatedLobpcg,d.deflatedLobpcgLambdaMax)},"deflatedLobpcgMaximumLockedLeakage":${jnum(d.deflatedLobpcgMaximumLockedLeakage)},"deflatedComplementGramMaximumOffDiagonal":${jnum(d.deflatedComplementGramMaximumOffDiagonal)},"deflatedComplementGramMaximumDiagonalError":${jnum(d.deflatedComplementGramMaximumDiagonalError)},"deflatedLobpcgFullHChecks":$fullHChecks,"deflatedLobpcgConfirmedCount":${d.deflatedLobpcgConfirmedCount},"deflatedLobpcgBorderlineCount":${d.deflatedLobpcgBorderlineCount},"cumulativeLockedModeCount":${d.cumulativeLockedModeCount},"cumulativeLockedGramMaximumOffDiagonal":${jnum(d.cumulativeLockedGramMaximumOffDiagonal)},"cumulativeLockedGramMaximumDiagonalError":${jnum(d.cumulativeLockedGramMaximumDiagonalError)},"cumulativeLockedSubspaceResidualFrobenius":${jnum(d.cumulativeLockedSubspaceResidualFrobenius)},"secondDeflatedComplementLobpcg":${jweak(d.secondDeflatedLobpcg,d.secondDeflatedLobpcgLambdaMax)},"secondDeflatedLobpcgConfirmedCount":${d.secondDeflatedLobpcgConfirmedCount},"secondDeflatedLobpcgBorderlineCount":${d.secondDeflatedLobpcgBorderlineCount},"secondDeflatedLobpcgMaximumLockedLeakage":${jnum(d.secondDeflatedLobpcgMaximumLockedLeakage)},"secondComplementGramMaximumOffDiagonal":${jnum(d.secondComplementGramMaximumOffDiagonal)},"secondComplementGramMaximumDiagonalError":${jnum(d.secondComplementGramMaximumDiagonalError)},"secondDeflatedLobpcgFullHChecks":$secondFullHChecks,"minimumAdditionalRitzValue":${jnum(d.minimumAdditionalRitzValue)},"minimumAdditionalRitzResidual":${jnum(d.minimumAdditionalRitzResidual)},"deflatedLanczos":{"probes":${d.deflatedLanczosProbes},"steps":${d.deflatedLanczosSteps}},"additionalCandidates":$candidates,"deflatedSlqCrossCheck":$thresholds}"""
     }
 
     private fun jcg(c:CgResult)=c.history.joinToString(prefix="{\"termination\":${jstr(c.termination)},\"iterations\":${c.history.last().iteration},\"trajectory\":[",postfix="]}"){p->
@@ -1436,6 +1545,24 @@ class LargeScaleBoundarySpectrumDiagnosticTest {
                 cDeflated.deflatedComplementGramMaximumDiagonalError < 1e-8)
         assertTrue("Full-H complementary Ritz residual checks must be finite",
             cDeflated.deflatedLobpcgFullHChecks.all {
+                it.eigenvalue.isFinite() && it.residual.isFinite() &&
+                    it.operatorScaledResidual.isFinite()
+            })
+        assertEquals("C second-stage lock must contain 18 independent candidates",
+            2 * (K + 1), cDeflated.cumulativeLockedModeCount)
+        assertTrue("C cumulative locked Gram matrix must be orthonormal",
+            cDeflated.cumulativeLockedGramMaximumOffDiagonal < 1e-8 &&
+                cDeflated.cumulativeLockedGramMaximumDiagonalError < 1e-8)
+        assertTrue("Second-stage deflated LOBPCG values and residuals must be finite",
+            cDeflated.secondDeflatedLobpcg.values.all { it.isFinite() } &&
+                cDeflated.secondDeflatedLobpcg.residuals.all { it.isFinite() })
+        assertTrue("Second-stage complement must remain orthogonal to the 18 locked modes",
+            cDeflated.secondDeflatedLobpcgMaximumLockedLeakage < 1e-8)
+        assertTrue("Second-stage complement vectors must remain mutually orthogonal",
+            cDeflated.secondComplementGramMaximumOffDiagonal < 1e-8 &&
+                cDeflated.secondComplementGramMaximumDiagonalError < 1e-8)
+        assertTrue("Second-stage full-H residual checks must be finite",
+            cDeflated.secondDeflatedLobpcgFullHChecks.all {
                 it.eigenvalue.isFinite() && it.residual.isFinite() &&
                     it.operatorScaledResidual.isFinite()
             })
