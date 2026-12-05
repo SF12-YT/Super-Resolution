@@ -901,10 +901,10 @@ class LargeScaleBoundarySpectrumDiagnosticTest {
     private fun jarr(values:Iterable<Double>)=values.joinToString(prefix="[",postfix="]"){jnum(it)}
     private fun jweak(w:Weak,lambdaMax:Double):String {
         val modes=(0..K).joinToString(prefix="[",postfix="]"){i->
-            "{\"index\":\${i+1},\"eigenvalue\":\${jnum(w.values[i])},"+
-                "\"absoluteRitzResidual\":\${jnum(w.residuals[i])},"+
-                "\"relativeToEigenvalue\":\${jnum(w.relativeResiduals[i])},"+
-                "\"relativeToOperatorScale\":\${jnum(w.operatorScaledResiduals[i])}}"
+            "{\"index\":${i+1},\"eigenvalue\":${jnum(w.values[i])},"+
+                "\"absoluteRitzResidual\":${jnum(w.residuals[i])},"+
+                "\"relativeToEigenvalue\":${jnum(w.relativeResiduals[i])},"+
+                "\"relativeToOperatorScale\":${jnum(w.operatorScaledResiduals[i])}}"
         }
         val classifications=RANK_FACTORS.joinToString(prefix="[",postfix="]"){factor->
             val threshold=lambdaMax*factor
@@ -916,16 +916,16 @@ class LargeScaleBoundarySpectrumDiagnosticTest {
                     lower>threshold -> "ABOVE_THRESHOLD"
                     else -> "UNRESOLVED"
                 }
-                "{\"index\":\${i+1},\"status\":\${jstr(status)},\"lowerResidualBound\":\${jnum(lower)},\"upperResidualBound\":\${jnum(upper)}}"
+                "{\"index\":${i+1},\"status\":${jstr(status)},\"lowerResidualBound\":${jnum(lower)},\"upperResidualBound\":${jnum(upper)}}"
             }
-            "{\"factor\":\${jnum(factor)},\"threshold\":\${jnum(threshold)},\"perRitzPairRelations\":$pairs}"
+            "{\"factor\":${jnum(factor)},\"threshold\":${jnum(threshold)},\"perRitzPairRelations\":$pairs}"
         }
         return "{\"algorithm\":\"BLOCK_LOBPCG_WITH_TILE_BLOCK_JACOBI\",\"predeclaredK\":$K,"+
-            "\"reportedRitzPairs\":\${K+1},\"blockSize\":\${w.blockSize},\"preconditionerTileSize\":\${w.tileSize},"+
-            "\"preconditionerShift\":\${jnum(w.preconditionerShift)},\"iterations\":\${w.iterations},"+
-            "\"termination\":\${jstr(w.termination)},\"convergedKPlusOne\":\${w.converged},"+
-            "\"rowStencilParityMaximumError\":\${jnum(w.rowParityMaximumError)},\"lowestRitzPairs\":$modes,"+
-            "\"gapBelowLambdaK\":\${jnum(w.lowerGap)},\"gapAboveLambdaK\":\${jnum(w.upperGap)},"+
+            "\"reportedRitzPairs\":${K+1},\"blockSize\":${w.blockSize},\"preconditionerTileSize\":${w.tileSize},"+
+            "\"preconditionerShift\":${jnum(w.preconditionerShift)},\"iterations\":${w.iterations},"+
+            "\"termination\":${jstr(w.termination)},\"convergedKPlusOne\":${w.converged},"+
+            "\"rowStencilParityMaximumError\":${jnum(w.rowParityMaximumError)},\"lowestRitzPairs\":$modes,"+
+            "\"gapBelowLambdaK\":${jnum(w.lowerGap)},\"gapAboveLambdaK\":${jnum(w.upperGap)},"+
             "\"thresholdRelationsForLowestRitzPairs\":$classifications}"
     }
     private fun jrank(lines:List<RankLine>)=lines.joinToString(prefix="[",postfix="]"){r->
