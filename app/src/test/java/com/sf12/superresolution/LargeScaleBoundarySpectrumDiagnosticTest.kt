@@ -987,6 +987,10 @@ class LargeScaleBoundarySpectrumDiagnosticTest {
         val secondComplementGramMaximumOffDiagonal: Double,
         val secondComplementGramMaximumDiagonalError: Double,
         val secondDeflatedLobpcgFullHChecks: List<DeflatedCandidate>,
+        val secondDeflatedSlqProbes: Int,
+        val secondDeflatedSlqSteps: Int,
+        val secondDeflatedSlqMaximumLockedLeakage: Double,
+        val secondDeflatedSlqThresholds: List<DeflatedThresholdLine>,
         val additionalCandidates: List<DeflatedCandidate>,
         val slqThresholds: List<DeflatedThresholdLine>
     )
@@ -1217,6 +1221,45 @@ class LargeScaleBoundarySpectrumDiagnosticTest {
         val secondDeflatedBorderline =
             secondDeflatedFullHChecks.count { it.status == "BORDERLINE_ADDITIONAL_CANDIDATE" }
 
+        val secondDeflatedOperator: (DoubleArray) -> DoubleArray = { input ->
+            val projectedInput = projectOut(input, cumulativeLocked)
+            projectOut(model.normal(projectedInput), cumulativeLocked)
+        }
+        val secondSlqProbeCount = 12
+        val secondSlqLanczosSteps = 128
+        val secondSlqProbeNodes = ArrayList<List<Node>>(secondSlqProbeCount)
+        var secondSlqMaximumBasisLeakage = 0.0
+        for (probeIndex in 0 until secondSlqProbeCount) {
+            val random = Random(SEED + 9900 + probeIndex)
+            val raw = DoubleArray(N) { if (random.nextBoolean()) 1.0 else -1.0 }
+            val start = projectOut(raw, cumulativeLocked)
+            check(norm(start) > 1e-12) { "Second-stage deflated SLQ probe collapsed" }
+            val run = lanczos(secondDeflatedOperator, start, secondSlqLanczosSteps)
+            secondSlqProbeNodes += nodes(run, dot(start, start))
+            for (basisVector in run.basis) for (lockedVector in cumulativeLocked) {
+                secondSlqMaximumBasisLeakage =
+                    max(secondSlqMaximumBasisLeakage, abs(dot(basisVector, lockedVector)))
+            }
+        }
+        val secondSlqLines = RANK_FACTORS.map { factor ->
+            val currentThreshold = lambdaMaxEstimate * factor
+            val estimates = secondSlqProbeNodes.map { probe ->
+                probe.filter { it.value <= currentThreshold }.sumOf { it.weight }
+            }
+            val mean = estimates.average()
+            val variance = estimates.sumOf { (it - mean) * (it - mean) } /
+                max(1, estimates.size - 1).toDouble()
+            val confidence = 2.201 * sqrt(variance / estimates.size)
+            val straddling = secondSlqProbeNodes.sumOf { probe ->
+                probe.count { it.value - it.residual <= currentThreshold &&
+                    it.value + it.residual >= currentThreshold }
+            }
+            DeflatedThresholdLine(
+                factor, currentThreshold, mean, confidence, straddling,
+                if (straddling > 0) "UNRESOLVED" else "STOCHASTIC_ESTIMATE_ONLY"
+            )
+        }
+
         val probeCount = 8
         val lanczosSteps = 96
         val acceptedVectors = ArrayList<DoubleArray>()
@@ -1361,6 +1404,10 @@ class LargeScaleBoundarySpectrumDiagnosticTest {
             secondComplementGramMaximumOffDiagonal = secondGramMaxOffDiagonal,
             secondComplementGramMaximumDiagonalError = secondGramMaxDiagonalError,
             secondDeflatedLobpcgFullHChecks = secondDeflatedFullHChecks,
+            secondDeflatedSlqProbes = secondSlqProbeCount,
+            secondDeflatedSlqSteps = secondSlqLanczosSteps,
+            secondDeflatedSlqMaximumLockedLeakage = secondSlqMaximumBasisLeakage,
+            secondDeflatedSlqThresholds = secondSlqLines,
             additionalCandidates = additional,
             slqThresholds = slqLines
         )
@@ -1442,7 +1489,10 @@ class LargeScaleBoundarySpectrumDiagnosticTest {
         val secondFullHChecks = d.secondDeflatedLobpcgFullHChecks.joinToString(prefix = "[", postfix = "]") { c ->
             """{"eigenvalue":${jnum(c.eigenvalue)},"absoluteResidual":${jnum(c.residual)},"operatorScaledResidual":${jnum(c.operatorScaledResidual)},"independenceFraction":${jnum(c.independenceFraction)},"status":${jstr(c.status)}}"""
         }
-        return """{"lockedModeCount":${d.lockedModeCount},"lockedConfirmedLowerBound":${d.lockedConfirmedLowerBound},"additionalConfirmedNearZeroCandidates":${d.additionalConfirmedCount},"additionalBorderlineCandidates":${d.additionalBorderlineCount},"observedCandidateCountLowerBound":${d.candidateCountLowerBound},"observedCandidateCountUpperBound":${d.observedCandidateCountUpperBound},"globalNullityUpperBoundCertified":${d.globalNullityUpperBoundCertified},"k8BoundaryInsideLockedNearZeroCluster":${d.k8BoundaryInsideLockedNearZeroCluster},"maxLockedDiagonalError":${jnum(d.maxLockedDiagonalError)},"maxLockedOffDiagonal":${jnum(d.maxLockedOffDiagonal)},"lockedGramEigenvalueBounds":[${jnum(d.lockedGramMinimumEigenvalue)},${jnum(d.lockedGramMaximumEigenvalue)}],"lockedSubspaceResidualFrobenius":${jnum(d.lockedSubspaceResidualFrobenius)},"projectionIdempotenceRelativeError":${jnum(d.projectionIdempotenceRelativeError)},"projectedSymmetryRelativeError":${jnum(d.projectedSymmetryRelativeError)},"projectedPsdRayleigh":${jnum(d.projectedPsdRayleigh)},"maxDeflatedLanczosBasisLeakage":${jnum(d.maxDeflatedBasisLeakage)},"deflatedComplementLobpcg":${jweak(d.deflatedLobpcg,d.deflatedLobpcgLambdaMax)},"deflatedLobpcgMaximumLockedLeakage":${jnum(d.deflatedLobpcgMaximumLockedLeakage)},"deflatedComplementGramMaximumOffDiagonal":${jnum(d.deflatedComplementGramMaximumOffDiagonal)},"deflatedComplementGramMaximumDiagonalError":${jnum(d.deflatedComplementGramMaximumDiagonalError)},"deflatedLobpcgFullHChecks":$fullHChecks,"deflatedLobpcgConfirmedCount":${d.deflatedLobpcgConfirmedCount},"deflatedLobpcgBorderlineCount":${d.deflatedLobpcgBorderlineCount},"cumulativeLockedModeCount":${d.cumulativeLockedModeCount},"cumulativeLockedGramMaximumOffDiagonal":${jnum(d.cumulativeLockedGramMaximumOffDiagonal)},"cumulativeLockedGramMaximumDiagonalError":${jnum(d.cumulativeLockedGramMaximumDiagonalError)},"cumulativeLockedSubspaceResidualFrobenius":${jnum(d.cumulativeLockedSubspaceResidualFrobenius)},"secondDeflatedComplementLobpcg":${jweak(d.secondDeflatedLobpcg,d.secondDeflatedLobpcgLambdaMax)},"secondDeflatedLobpcgConfirmedCount":${d.secondDeflatedLobpcgConfirmedCount},"secondDeflatedLobpcgBorderlineCount":${d.secondDeflatedLobpcgBorderlineCount},"secondDeflatedLobpcgMaximumLockedLeakage":${jnum(d.secondDeflatedLobpcgMaximumLockedLeakage)},"secondComplementGramMaximumOffDiagonal":${jnum(d.secondComplementGramMaximumOffDiagonal)},"secondComplementGramMaximumDiagonalError":${jnum(d.secondComplementGramMaximumDiagonalError)},"secondDeflatedLobpcgFullHChecks":$secondFullHChecks,"minimumAdditionalRitzValue":${jnum(d.minimumAdditionalRitzValue)},"minimumAdditionalRitzResidual":${jnum(d.minimumAdditionalRitzResidual)},"deflatedLanczos":{"probes":${d.deflatedLanczosProbes},"steps":${d.deflatedLanczosSteps}},"additionalCandidates":$candidates,"deflatedSlqCrossCheck":$thresholds}"""
+        val secondSlqThresholds = d.secondDeflatedSlqThresholds.joinToString(prefix = "[", postfix = "]") { r ->
+            """{"factor":${jnum(r.factor)},"threshold":${jnum(r.threshold)},"estimatedAdditionalEigenvaluesBelow":${jnum(r.estimatedAdditionalEigenvaluesBelow)},"confidence95HalfWidth":${jnum(r.confidence95HalfWidth)},"straddlingRitzIntervalCount":${r.straddlingIntervals},"status":${jstr(r.status)}}"""
+        }
+        return """{"lockedModeCount":${d.lockedModeCount},"lockedConfirmedLowerBound":${d.lockedConfirmedLowerBound},"additionalConfirmedNearZeroCandidates":${d.additionalConfirmedCount},"additionalBorderlineCandidates":${d.additionalBorderlineCount},"observedCandidateCountLowerBound":${d.candidateCountLowerBound},"observedCandidateCountUpperBound":${d.observedCandidateCountUpperBound},"globalNullityUpperBoundCertified":${d.globalNullityUpperBoundCertified},"k8BoundaryInsideLockedNearZeroCluster":${d.k8BoundaryInsideLockedNearZeroCluster},"maxLockedDiagonalError":${jnum(d.maxLockedDiagonalError)},"maxLockedOffDiagonal":${jnum(d.maxLockedOffDiagonal)},"lockedGramEigenvalueBounds":[${jnum(d.lockedGramMinimumEigenvalue)},${jnum(d.lockedGramMaximumEigenvalue)}],"lockedSubspaceResidualFrobenius":${jnum(d.lockedSubspaceResidualFrobenius)},"projectionIdempotenceRelativeError":${jnum(d.projectionIdempotenceRelativeError)},"projectedSymmetryRelativeError":${jnum(d.projectedSymmetryRelativeError)},"projectedPsdRayleigh":${jnum(d.projectedPsdRayleigh)},"maxDeflatedLanczosBasisLeakage":${jnum(d.maxDeflatedBasisLeakage)},"deflatedComplementLobpcg":${jweak(d.deflatedLobpcg,d.deflatedLobpcgLambdaMax)},"deflatedLobpcgMaximumLockedLeakage":${jnum(d.deflatedLobpcgMaximumLockedLeakage)},"deflatedComplementGramMaximumOffDiagonal":${jnum(d.deflatedComplementGramMaximumOffDiagonal)},"deflatedComplementGramMaximumDiagonalError":${jnum(d.deflatedComplementGramMaximumDiagonalError)},"deflatedLobpcgFullHChecks":$fullHChecks,"deflatedLobpcgConfirmedCount":${d.deflatedLobpcgConfirmedCount},"deflatedLobpcgBorderlineCount":${d.deflatedLobpcgBorderlineCount},"cumulativeLockedModeCount":${d.cumulativeLockedModeCount},"cumulativeLockedGramMaximumOffDiagonal":${jnum(d.cumulativeLockedGramMaximumOffDiagonal)},"cumulativeLockedGramMaximumDiagonalError":${jnum(d.cumulativeLockedGramMaximumDiagonalError)},"cumulativeLockedSubspaceResidualFrobenius":${jnum(d.cumulativeLockedSubspaceResidualFrobenius)},"secondDeflatedComplementLobpcg":${jweak(d.secondDeflatedLobpcg,d.secondDeflatedLobpcgLambdaMax)},"secondDeflatedLobpcgConfirmedCount":${d.secondDeflatedLobpcgConfirmedCount},"secondDeflatedLobpcgBorderlineCount":${d.secondDeflatedLobpcgBorderlineCount},"secondDeflatedLobpcgMaximumLockedLeakage":${jnum(d.secondDeflatedLobpcgMaximumLockedLeakage)},"secondComplementGramMaximumOffDiagonal":${jnum(d.secondComplementGramMaximumOffDiagonal)},"secondComplementGramMaximumDiagonalError":${jnum(d.secondComplementGramMaximumDiagonalError)},"secondDeflatedLobpcgFullHChecks":$secondFullHChecks,"secondDeflatedLanczos":{"probes":${d.secondDeflatedSlqProbes},"steps":${d.secondDeflatedSlqSteps},"maximumLockedBasisLeakage":${jnum(d.secondDeflatedSlqMaximumLockedLeakage)}},"secondDeflatedSlqCrossCheck":$secondSlqThresholds,"minimumAdditionalRitzValue":${jnum(d.minimumAdditionalRitzValue)},"minimumAdditionalRitzResidual":${jnum(d.minimumAdditionalRitzResidual)},"deflatedLanczos":{"probes":${d.deflatedLanczosProbes},"steps":${d.deflatedLanczosSteps}},"additionalCandidates":$candidates,"deflatedSlqCrossCheck":$thresholds}"""
     }
 
     private fun jcg(c:CgResult)=c.history.joinToString(prefix="{\"termination\":${jstr(c.termination)},\"iterations\":${c.history.last().iteration},\"trajectory\":[",postfix="]}"){p->
@@ -1566,6 +1616,10 @@ class LargeScaleBoundarySpectrumDiagnosticTest {
                 it.eigenvalue.isFinite() && it.residual.isFinite() &&
                     it.operatorScaledResidual.isFinite()
             })
+        assertTrue("C cumulative locked-subspace residual must be finite",
+            cDeflated.cumulativeLockedSubspaceResidualFrobenius.isFinite())
+        assertTrue("Second-stage SLQ basis must remain orthogonal to all 18 locked modes",
+            cDeflated.secondDeflatedSlqMaximumLockedLeakage < 1e-8)
 
         val cg=mutableMapOf<Mode,CgResult>()
         for(m in models){
