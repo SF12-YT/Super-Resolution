@@ -551,6 +551,247 @@ private data class ModularPrimeRank(
         )
     }
 
+    private data class SingularRitzCheck(
+        val singularValueRitz: Double,
+        val leftResidualNorm: Double,
+        val rightResidualNorm: Double,
+        val relativeTwoSidedResidual: Double
+    )
+    private data class SmallCoreSvd(
+        val singularValues: DoubleArray,
+        /** Row = right-space coordinate; column = singular vector. */
+        val rightVectors: Array<DoubleArray>,
+        val sweeps: Int,
+        val converged: Boolean
+    )
+    private data class GolubKahanDiagnostic(
+        val rows: Int,
+        val columns: Int,
+        val steps: Int,
+        val startingSeed: Int,
+        val maximumBasisOrthogonalityLeakage: Double,
+        val projectedCoreOffBidiagonalRelativeFrobenius: Double,
+        val projectedSingularValueMaximum: Double,
+        val oneSidedJacobiSweeps: Int,
+        val oneSidedJacobiConverged: Boolean,
+        val smallestRitzPairs: List<SingularRitzCheck>,
+        val weakestRitzPairsConverged: Boolean,
+        val relativeResidualTolerance: Double
+    )
+
+    private fun sparseMeasurementApply(rows: List<MeasurementRow>, vector: DoubleArray): DoubleArray {
+        val output = DoubleArray(rows.size)
+        for (rowIndex in rows.indices) {
+            val row = rows[rowIndex]
+            var value = 0.0
+            for (entry in row.indices.indices) value += row.weights[entry] * vector[row.indices[entry]]
+            output[rowIndex] = value
+        }
+        return output
+    }
+
+    private fun sparseMeasurementAdjoint(
+        rows: List<MeasurementRow>, values: DoubleArray, columnCount: Int
+    ): DoubleArray {
+        require(values.size == rows.size)
+        val output = DoubleArray(columnCount)
+        for (rowIndex in rows.indices) {
+            val row = rows[rowIndex]
+            val value = values[rowIndex]
+            for (entry in row.indices.indices) output[row.indices[entry]] += row.weights[entry] * value
+        }
+        return output
+    }
+
+    /** Two-pass modified Gram-Schmidt; returns largest post-pass leakage. */
+    private fun reorthogonalize(vector: DoubleArray, basis: List<DoubleArray>): Double {
+        repeat(2) {
+            for (basisVector in basis) {
+                val coefficient = dot(basisVector, vector)
+                axpy(vector, -coefficient, basisVector)
+            }
+        }
+        var maximumLeakage = 0.0
+        for (basisVector in basis) maximumLeakage = max(maximumLeakage, abs(dot(basisVector, vector)))
+        return maximumLeakage
+    }
+
+    /** One-sided Jacobi SVD of a small rectangular core; never forms core^T*core. */
+    private fun oneSidedJacobiSvd(input: Array<DoubleArray>, maximumSweeps: Int = 80): SmallCoreSvd {
+        val rowCount = input.size
+        require(rowCount > 0)
+        val columnCount = input[0].size
+        require(columnCount > 0 && input.all { it.size == columnCount })
+        val work = Array(rowCount) { input[it].copyOf() }
+        val rotations = Array(columnCount) { row ->
+            DoubleArray(columnCount) { column -> if (row == column) 1.0 else 0.0 }
+        }
+        var completedSweeps = 0
+        var converged = false
+        for (sweep in 0 until maximumSweeps) {
+            var changed = false
+            for (p in 0 until columnCount - 1) for (q in p + 1 until columnCount) {
+                var alpha = 0.0
+                var beta = 0.0
+                var gamma = 0.0
+                for (row in 0 until rowCount) {
+                    val vp = work[row][p]
+                    val vq = work[row][q]
+                    alpha += vp * vp
+                    beta += vq * vq
+                    gamma += vp * vq
+                }
+                if (alpha <= 0.0 || beta <= 0.0 || abs(gamma) <= 4e-15 * sqrt(alpha * beta)) continue
+                val tau = (beta - alpha) / (2.0 * gamma)
+                val t = if (tau >= 0.0) 1.0 / (tau + hypot(tau, 1.0))
+                    else -1.0 / (-tau + hypot(tau, 1.0))
+                val cosine = 1.0 / hypot(1.0, t)
+                val sine = t * cosine
+                for (row in 0 until rowCount) {
+                    val oldP = work[row][p]
+                    val oldQ = work[row][q]
+                    work[row][p] = cosine * oldP - sine * oldQ
+                    work[row][q] = sine * oldP + cosine * oldQ
+                }
+                for (row in 0 until columnCount) {
+                    val oldP = rotations[row][p]
+                    val oldQ = rotations[row][q]
+                    rotations[row][p] = cosine * oldP - sine * oldQ
+                    rotations[row][q] = sine * oldP + cosine * oldQ
+                }
+                changed = true
+            }
+            completedSweeps = sweep + 1
+            if (!changed) {
+                converged = true
+                break
+            }
+        }
+        val unsortedValues = DoubleArray(columnCount) { column ->
+            var squaredNorm = 0.0
+            for (row in 0 until rowCount) squaredNorm += work[row][column] * work[row][column]
+            sqrt(squaredNorm)
+        }
+        val order = (0 until columnCount).sortedBy { unsortedValues[it] }
+        val singularValues = DoubleArray(columnCount) { unsortedValues[order[it]] }
+        val rightVectors = Array(columnCount) { row ->
+            DoubleArray(columnCount) { column -> rotations[row][order[column]] }
+        }
+        return SmallCoreSvd(singularValues, rightVectors, completedSweeps, converged)
+    }
+
+    /**
+     * Deterministic fully re-orthogonalized Golub-Kahan bidiagonalization of
+     * sparse A_C, followed by direct one-sided Jacobi SVD of its projected core.
+     */
+    private fun golubKahanDiagnostic(
+        rows: List<MeasurementRow>, columnCount: Int, steps: Int = 256
+    ): GolubKahanDiagnostic {
+        require(rows.isNotEmpty() && columnCount > 0 && steps > 1)
+        val seed = SEED + 24001
+        val random = Random(seed)
+        val initial = DoubleArray(columnCount) { random.nextDouble(-1.0, 1.0) }
+        val firstLeft = sparseMeasurementApply(rows, initial)
+        val firstLeftNorm = norm(firstLeft)
+        require(firstLeftNorm > 0.0 && firstLeftNorm.isFinite())
+        val leftBasis = mutableListOf(scale(firstLeft, 1.0 / firstLeftNorm))
+        val firstAdjoint = sparseMeasurementAdjoint(rows, leftBasis[0], columnCount)
+        val firstBeta = norm(firstAdjoint)
+        require(firstBeta > 0.0 && firstBeta.isFinite())
+        val rightBasis = mutableListOf(scale(firstAdjoint, 1.0 / firstBeta))
+        val beta = mutableListOf(firstBeta)
+        val alpha = ArrayList<Double>(steps)
+        var maximumOrthogonalityLeakage = 0.0
+
+        for (step in 0 until steps) {
+            val leftResidual = sparseMeasurementApply(rows, rightBasis[step])
+            axpy(leftResidual, -beta[step], leftBasis[step])
+            maximumOrthogonalityLeakage = max(
+                maximumOrthogonalityLeakage, reorthogonalize(leftResidual, leftBasis)
+            )
+            val nextAlpha = norm(leftResidual)
+            check(nextAlpha.isFinite() && nextAlpha > 1e-14) {
+                "Golub-Kahan left breakdown at step $step: alpha=$nextAlpha"
+            }
+            alpha += nextAlpha
+            val nextLeft = scale(leftResidual, 1.0 / nextAlpha)
+            leftBasis += nextLeft
+
+            val rightResidual = sparseMeasurementAdjoint(rows, nextLeft, columnCount)
+            axpy(rightResidual, -nextAlpha, rightBasis[step])
+            maximumOrthogonalityLeakage = max(
+                maximumOrthogonalityLeakage, reorthogonalize(rightResidual, rightBasis)
+            )
+            val nextBeta = norm(rightResidual)
+            check(nextBeta.isFinite())
+            beta += nextBeta
+            if (step + 1 < steps) {
+                check(nextBeta > 1e-14) {
+                    "Golub-Kahan right breakdown before requested depth at step $step"
+                }
+                rightBasis += scale(rightResidual, 1.0 / nextBeta)
+            }
+        }
+
+        // Recompute U^T A_C V from the original sparse matrix so reorthogonalization
+        // corrections are visible rather than silently assuming an exact bidiagonal core.
+        val core = Array(steps + 1) { DoubleArray(steps) }
+        for (column in 0 until steps) {
+            val applied = sparseMeasurementApply(rows, rightBasis[column])
+            for (row in 0..steps) core[row][column] = dot(leftBasis[row], applied)
+        }
+        var offBidiagonalSquared = 0.0
+        var coreSquared = 0.0
+        for (row in core.indices) for (column in 0 until steps) {
+            val value = core[row][column]
+            coreSquared += value * value
+            if (row != column && row != column + 1) offBidiagonalSquared += value * value
+        }
+        val offBidiagonalRelative = sqrt(offBidiagonalSquared) / max(1e-300, sqrt(coreSquared))
+        val coreSvd = oneSidedJacobiSvd(core)
+        val ritzPairs = (0 until min(8, steps)).map { sortedIndex ->
+            val singularValue = coreSvd.singularValues[sortedIndex]
+            check(singularValue > 0.0 && singularValue.isFinite())
+            val rightCoefficients = DoubleArray(steps) { row -> coreSvd.rightVectors[row][sortedIndex] }
+            val leftCoefficients = DoubleArray(steps + 1) { row ->
+                var value = 0.0
+                for (column in 0 until steps) value += core[row][column] * rightCoefficients[column]
+                value / singularValue
+            }
+            val leftRitz = DoubleArray(rows.size)
+            for (basisIndex in leftBasis.indices) axpy(leftRitz, leftCoefficients[basisIndex], leftBasis[basisIndex])
+            val rightRitz = DoubleArray(columnCount)
+            for (basisIndex in rightBasis.indices) axpy(rightRitz, rightCoefficients[basisIndex], rightBasis[basisIndex])
+            val leftResidual = sparseMeasurementApply(rows, rightRitz)
+            axpy(leftResidual, -singularValue, leftRitz)
+            val rightResidual = sparseMeasurementAdjoint(rows, leftRitz, columnCount)
+            axpy(rightResidual, -singularValue, rightRitz)
+            val leftResidualNorm = norm(leftResidual)
+            val rightResidualNorm = norm(rightResidual)
+            SingularRitzCheck(
+                singularValue,
+                leftResidualNorm,
+                rightResidualNorm,
+                hypot(leftResidualNorm, rightResidualNorm) / max(1e-300, singularValue)
+            )
+        }
+        val ritzTolerance = 1e-6
+        return GolubKahanDiagnostic(
+            rows = rows.size,
+            columns = columnCount,
+            steps = steps,
+            startingSeed = seed,
+            maximumBasisOrthogonalityLeakage = maximumOrthogonalityLeakage,
+            projectedCoreOffBidiagonalRelativeFrobenius = offBidiagonalRelative,
+            projectedSingularValueMaximum = coreSvd.singularValues.last(),
+            oneSidedJacobiSweeps = coreSvd.sweeps,
+            oneSidedJacobiConverged = coreSvd.converged,
+            smallestRitzPairs = ritzPairs,
+            weakestRitzPairsConverged = ritzPairs.all { it.relativeTwoSidedResidual <= ritzTolerance },
+            relativeResidualTolerance = ritzTolerance
+        )
+    }
+
     /** Deterministic maximum matching plus a Konig minimum-vertex-cover certificate. */
     private fun structuralRankCheck(
         rowsByFrame: List<List<MeasurementRow>>,
@@ -2405,6 +2646,13 @@ private data class Combined54Check(
             "\"status\":${jstr(r.status)}}"
     }
 
+private fun jgolubKahan(d: GolubKahanDiagnostic): String {
+    val pairs = d.smallestRitzPairs.joinToString(prefix = "[", postfix = "]") { p ->
+        """{"singularValueRitz":\${jnum(p.singularValueRitz)},"leftResidualNorm":\${jnum(p.leftResidualNorm)},"rightResidualNorm":\${jnum(p.rightResidualNorm)},"relativeTwoSidedResidual":\${jnum(p.relativeTwoSidedResidual)}}"""
+    }
+    return """{"rows":\${d.rows},"columns":\${d.columns},"steps":\${d.steps},"startingSeed":\${d.startingSeed},"method":"FULLY_REORTHOGONALIZED_GOLUB_KAHAN_ON_A_C","reorthogonalization":"two-pass modified Gram-Schmidt on left and right bases","maximumBasisOrthogonalityLeakage":\${jnum(d.maximumBasisOrthogonalityLeakage)},"projectedCoreShape":[\${d.steps + 1},\${d.steps}],"projectedCoreOffBidiagonalRelativeFrobenius":\${jnum(d.projectedCoreOffBidiagonalRelativeFrobenius)},"projectedCoreSvd":"one-sided Jacobi rotations directly on the rectangular projected core; A_C^T A_C is never formed","oneSidedJacobiSweeps":\${d.oneSidedJacobiSweeps},"oneSidedJacobiConverged":\${d.oneSidedJacobiConverged},"projectedSingularValueMaximum":\${jnum(d.projectedSingularValueMaximum)},"smallestRitzPairs":$pairs,"weakestRitzPairsConverged":\${d.weakestRitzPairsConverged},"relativeResidualTolerance":\${d.relativeResidualTolerance},"interpretation":"These are 256-step projected singular-value Ritz estimates with direct two-sided residual checks. If weakestRitzPairsConverged is false, the truncated bidiagonalization has not resolved the smallest nonzero singular values; its smallest projected Ritz value is not a certified estimate or bound for sigma_min(A_C), and it does not change the exact rank certificate."}"""
+}
+
 private fun jstructuralRank(s: StructuralRankCheck): String {
     val primeResults = s.modularRankCertificate.primeResults.joinToString(
         prefix = "[", postfix = "]"
@@ -2525,6 +2773,25 @@ private fun jcombined54(d: Combined54Check): String {
             cModel, fields, cWeak.vectors, cWeak.values, cWeak.residuals,
             ranks.getValue(Mode.C_INTERIOR).lambdaMax
         )
+        val cMeasurementRows = measurementRows(Mode.C_INTERIOR, fields).flatten()
+        val cGolubKahan = golubKahanDiagnostic(cMeasurementRows, N, steps = 256)
+        assertEquals("C Golub-Kahan measurement-row count", 3300, cGolubKahan.rows)
+        assertEquals("C Golub-Kahan latent-column count", N, cGolubKahan.columns)
+        assertEquals("C Golub-Kahan iteration count", 256, cGolubKahan.steps)
+        assertTrue("C Golub-Kahan bases must remain numerically orthogonal",
+            cGolubKahan.maximumBasisOrthogonalityLeakage < 1e-8)
+        assertTrue("C projected core must retain bidiagonal structure",
+            cGolubKahan.projectedCoreOffBidiagonalRelativeFrobenius < 1e-8)
+        assertTrue("C projected-core one-sided Jacobi SVD must converge",
+            cGolubKahan.oneSidedJacobiConverged)
+        assertEquals("C must report eight weakest projected singular Ritz pairs",
+            8, cGolubKahan.smallestRitzPairs.size)
+        assertTrue("C projected singular Ritz values and residuals must be finite",
+            cGolubKahan.smallestRitzPairs.all {
+                it.singularValueRitz.isFinite() && it.singularValueRitz > 0.0 &&
+                    it.leftResidualNorm.isFinite() && it.rightResidualNorm.isFinite() &&
+                    it.relativeTwoSidedResidual.isFinite()
+            })
         assertEquals("C must retain all nine locked Ritz vectors", K + 1, cDeflated.lockedModeCount)
         assertEquals("All nine C candidates must clear strict residual/scale bounds",
             K + 1, cDeflated.lockedConfirmedLowerBound)
@@ -2760,7 +3027,7 @@ private fun jcombined54(d: Combined54Check): String {
                 "\"adjointRelativeErrors\":${jarr(parity.getValue(m.mode))},\"lambdaMaxEstimate\":${jnum(r.lambdaMax)},"+
                 "\"weakSubspace\":${jweak(w,r.lambdaMax)},\"rankToleranceSweep\":${jrank(r.lines)},\"cg\":${jcg(c)}}"
         }
-        val json="{\"schema\":\"sr-abc-3072-v2\",\"configuration\":{"+
+        val json="{\"schema\":\"sr-abc-3072-v3\",\"configuration\":{"+
             "\"latentWidth\":$HR_W,\"latentHeight\":$HR_H,\"latentVariables\":$N,"+
             "\"observationWidth\":$LR_W,\"observationHeight\":$LR_H,\"scale\":$SCALE,\"frames\":$FRAMES,"+
             "\"identityPsf\":[1.0],\"normalOperatorEigenvaluesAreSquaredSingularValues\":true,\"observationSource\":\"A_ZERO_EXTENSION_SHARED_RAW_BURST\","+
@@ -2773,8 +3040,8 @@ private fun jcombined54(d: Combined54Check): String {
             "\"rankToleranceFactors\":${jarr(RANK_FACTORS.asIterable())},\"truthSeed\":$SEED,\"initialEstimateSeed\":${SEED+1},"+
             "\"motionFieldPhases\":[0.0,0.67,1.34,2.0100000000000002,2.68],\"motionFields\":${jmotion(fields)},"+
             "\"cg\":{\"maxIterations\":$CG_LIMIT,\"relativeGradientTolerance\":$CG_REL,\"absoluteGradientTolerance\":$CG_ABS}},"+
-            "\"systems\":$systemJson,\"cDeflatedNullspace\":${jdeflated(cDeflated)},\"principalAnglesStatus\":${jstr(anglesStatus)},\"principalAngles\":${jangles(angles)},\"principalAnglesWithheldComparisons\":${withheldAngleComparisons.joinToString(prefix="[",postfix="]"){jstr(it)}},"+
-            "\"rankWarning\":\"SLQ counts remain separate broad-spectrum stochastic estimates, not tolerance-based effective ranks. C exact algebraic rank for the assembled binary64-coefficient stencil matrix is certified by a full-rank matched minor over two odd prime fields together with the structural upper bound; this does not imply a well-conditioned inverse. The predeclared K=8 spectral boundary remains unresolved and C principal-angle comparisons are withheld. A/B principal angles remain provisional diagnostics based on residual-separated K-subspaces, not exact subspace certificates. K was fixed before spectral analysis.\"}"
+            "\"systems\":$systemJson,\"cDeflatedNullspace\":${jdeflated(cDeflated)},\"cGolubKahan\":${jgolubKahan(cGolubKahan)},\"principalAnglesStatus\":${jstr(anglesStatus)},\"principalAngles\":${jangles(angles)},\"principalAnglesWithheldComparisons\":${withheldAngleComparisons.joinToString(prefix="[",postfix="]"){jstr(it)}},"+
+            "\"rankWarning\":\"SLQ counts remain separate broad-spectrum stochastic estimates, not tolerance-based effective ranks. C exact algebraic rank for the assembled binary64-coefficient stencil matrix is certified by a full-rank matched minor over two odd prime fields together with the structural upper bound; this does not imply a well-conditioned inverse. The 256-step fully reorthogonalized Golub-Kahan diagnostic operates directly on A_C, but its weakest projected Ritz pairs must pass two-sided residual checks before they can inform the smallest nonzero singular values. The predeclared K=8 spectral boundary remains unresolved and C principal-angle comparisons are withheld. A/B principal angles remain provisional diagnostics based on residual-separated K-subspaces, not exact subspace certificates. K was fixed before spectral analysis.\"}"
         val workspace=System.getenv("GITHUB_WORKSPACE")
         val report=if(!workspace.isNullOrBlank()) File(workspace,"app/build/reports/sr-abc-3072.json")
             else File("build/reports/sr-abc-3072.json")
