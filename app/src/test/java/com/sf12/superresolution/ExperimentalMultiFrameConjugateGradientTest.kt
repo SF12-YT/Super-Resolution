@@ -223,4 +223,66 @@ class ExperimentalMultiFrameConjugateGradientTest {
         assertTrue(result.solution.all { it.isFinite() })
     }
 
+
+    private fun largerField(dx: Float, dy: Float, width: Int, height: Int): SrMotionField =
+        SrMotionField(
+            sourceWidth = width, sourceHeight = height,
+            previewWidth = width, previewHeight = height,
+            originX = 0f, originY = 0f, spacingX = 1f, spacingY = 1f,
+            columns = 1, rows = 1,
+            dxPreview = floatArrayOf(dx), dyPreview = floatArrayOf(dy),
+            confidenceValues = floatArrayOf(1f)
+        )
+
+    @Test
+    fun `larger multi frame fractional motion solve remains stable and repeatable`() {
+        // 32x24 LR observations produce a 64x48 = 3,072-variable latent grid,
+        // 48x larger than the 8x8 latent grid used by the original 4x4 tests.
+        val width = 32
+        val height = 24
+        val fields = listOf(
+            largerField(0f, 0f, width, height),
+            largerField(0.25f, -0.125f, width, height),
+            largerField(-0.2f, 0.15f, width, height),
+            largerField(0.375f, 0.25f, width, height),
+            largerField(-0.3125f, -0.1875f, width, height)
+        )
+        val latentSize = width * height * 4
+        val random = Random(20261205)
+        val truth = DoubleArray(latentSize) { random.nextDouble(-0.8, 0.8) }
+        val emptyObservations = List(fields.size) { DoubleArray(width * height) }
+        val generator = ExperimentalMultiFrameSolverHarness(fields, emptyObservations, 2)
+        val observations = fields.indices.map { generator.predict(it, truth) }
+        val harness = ExperimentalMultiFrameSolverHarness(fields, observations, 2)
+        val initial = DoubleArray(latentSize) { random.nextDouble(-0.2, 0.2) }
+        val optimizer = ExperimentalMultiFrameConjugateGradient(harness)
+
+        val first = optimizer.solve(
+            initial, maxIterations = 120,
+            relativeGradientTolerance = 1e-7, absoluteGradientTolerance = 1e-11
+        )
+        val second = optimizer.solve(
+            initial, maxIterations = 120,
+            relativeGradientTolerance = 1e-7, absoluteGradientTolerance = 1e-11
+        )
+
+        assertArrayEquals(first.solution, second.solution, 0.0)
+        assertEquals(first.termination, second.termination)
+        assertEquals(first.iterations, second.iterations)
+        assertEquals(first.history.map { it.objective }, second.history.map { it.objective })
+        assertTrue("termination=${first.termination}, iterations=${first.iterations}",
+            first.finalObjective < first.initialObjective)
+        assertTrue("gradient did not decay enough: ${first.initialGradientNorm} -> ${first.finalGradientNorm}",
+            first.finalGradientNorm < first.initialGradientNorm * 0.1)
+        assertTrue(first.history.all {
+            it.objective.isFinite() && it.gradientNorm.isFinite() &&
+                it.stepSize.isFinite() && it.gradientNorm >= 0.0
+        })
+        assertTrue(first.history.drop(1).all { it.stepSize > 0.0 })
+        assertTrue(first.history.zipWithNext().all { (a, b) ->
+            b.objective <= a.objective + 128.0 * Math.ulp(maxOf(1.0, abs(a.objective)))
+        })
+        assertTrue(first.solution.all { it.isFinite() })
+    }
+
 }
