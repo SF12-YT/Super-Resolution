@@ -899,13 +899,34 @@ class LargeScaleBoundarySpectrumDiagnosticTest {
     private fun jnum(x:Double)=if(x.isFinite())java.lang.Double.toString(x) else "null"
     private fun jstr(s:String)="\""+s+"\""
     private fun jarr(values:Iterable<Double>)=values.joinToString(prefix="[",postfix="]"){jnum(it)}
-    private fun jweak(w:Weak):String {
+    private fun jweak(w:Weak,lambdaMax:Double):String {
         val modes=(0..K).joinToString(prefix="[",postfix="]"){i->
-            "{\"index\":"+(i+1)+",\"eigenvalue\":"+jnum(w.values[i])+",\"explicitRitzResidual\":"+jnum(w.residuals[i])+
-                ",\"relativeRitzResidual\":"+jnum(w.relativeResiduals[i])+"}"
+            "{\"index\":\${i+1},\"eigenvalue\":\${jnum(w.values[i])},"+
+                "\"absoluteRitzResidual\":\${jnum(w.residuals[i])},"+
+                "\"relativeToEigenvalue\":\${jnum(w.relativeResiduals[i])},"+
+                "\"relativeToOperatorScale\":\${jnum(w.operatorScaledResiduals[i])}}"
         }
-        return "{\"predeclaredK\":$K,\"poolDimension\":${w.poolDimension},\"lowestRitzPairs\":$modes,"+
-            "\"gapBelowLambdaK\":${jnum(w.lowerGap)},\"gapAboveLambdaK\":${jnum(w.upperGap)}}"
+        val classifications=RANK_FACTORS.joinToString(prefix="[",postfix="]"){factor->
+            val threshold=lambdaMax*factor
+            val pairs=(0..K).joinToString(prefix="[",postfix="]"){i->
+                val lower=w.values[i]-w.residuals[i]
+                val upper=w.values[i]+w.residuals[i]
+                val status=when {
+                    upper<threshold -> "BELOW_THRESHOLD"
+                    lower>threshold -> "ABOVE_THRESHOLD"
+                    else -> "UNRESOLVED"
+                }
+                "{\"index\":\${i+1},\"status\":\${jstr(status)},\"lowerResidualBound\":\${jnum(lower)},\"upperResidualBound\":\${jnum(upper)}}"
+            }
+            "{\"factor\":\${jnum(factor)},\"threshold\":\${jnum(threshold)},\"perRitzPairRelations\":$pairs}"
+        }
+        return "{\"algorithm\":\"BLOCK_LOBPCG_WITH_TILE_BLOCK_JACOBI\",\"predeclaredK\":$K,"+
+            "\"reportedRitzPairs\":\${K+1},\"blockSize\":\${w.blockSize},\"preconditionerTileSize\":\${w.tileSize},"+
+            "\"preconditionerShift\":\${jnum(w.preconditionerShift)},\"iterations\":\${w.iterations},"+
+            "\"termination\":\${jstr(w.termination)},\"convergedKPlusOne\":\${w.converged},"+
+            "\"rowStencilParityMaximumError\":\${jnum(w.rowParityMaximumError)},\"lowestRitzPairs\":$modes,"+
+            "\"gapBelowLambdaK\":\${jnum(w.lowerGap)},\"gapAboveLambdaK\":\${jnum(w.upperGap)},"+
+            "\"thresholdRelationsForLowestRitzPairs\":$classifications}"
     }
     private fun jrank(lines:List<RankLine>)=lines.joinToString(prefix="[",postfix="]"){r->
         val intervals=r.unresolvedIntervals.joinToString(prefix="[",postfix="]"){x->
@@ -969,7 +990,7 @@ class LargeScaleBoundarySpectrumDiagnosticTest {
         val weaks=mutableMapOf<Mode,Weak>()
         for(m in models){
             val rank=rankSweep(m)
-            val weak=weakSubspace(m)
+            val weak=blockLobpcgWeakSubspace(m,fields,rank.lambdaMax)
             assertTrue("${m.mode} finite low eigenvalues",weak.values.all{it.isFinite()})
             assertTrue("${m.mode} finite Ritz residuals",weak.residuals.all{it.isFinite()})
             assertTrue("${m.mode} finite relative Ritz residuals",weak.relativeResiduals.all{it.isFinite()})
@@ -997,30 +1018,32 @@ class LargeScaleBoundarySpectrumDiagnosticTest {
             cg[m.mode]=first
         }
 
-        val angles=listOf(
+        val subspacesConverged = Mode.values().all { weaks.getValue(it).converged }
+        val angles = if (subspacesConverged) listOf(
             principalAngles(weaks.getValue(Mode.A_ZERO).vectors,weaks.getValue(Mode.B_CLAMPED).vectors,"A","B"),
             principalAngles(weaks.getValue(Mode.A_ZERO).vectors,weaks.getValue(Mode.C_INTERIOR).vectors,"A","C"),
             principalAngles(weaks.getValue(Mode.B_CLAMPED).vectors,weaks.getValue(Mode.C_INTERIOR).vectors,"B","C")
-        )
+        ) else emptyList()
         val systemJson=models.joinToString(prefix="[",postfix="]"){m->
             val w=weaks.getValue(m.mode); val r=ranks.getValue(m.mode); val c=cg.getValue(m.mode)
             "{\"configuration\":${jstr(m.mode.name)},\"measurements\":${m.measurements},"+
                 "\"adjointRelativeErrors\":${jarr(parity.getValue(m.mode))},\"lambdaMaxEstimate\":${jnum(r.lambdaMax)},"+
-                "\"weakSubspace\":${jweak(w)},\"rankToleranceSweep\":${jrank(r.lines)},\"cg\":${jcg(c)}}"
+                "\"weakSubspace\":${jweak(w,r.lambdaMax)},\"rankToleranceSweep\":${jrank(r.lines)},\"cg\":${jcg(c)}}"
         }
         val json="{\"schema\":\"sr-abc-3072-v1\",\"configuration\":{"+
             "\"latentWidth\":$HR_W,\"latentHeight\":$HR_H,\"latentVariables\":$N,"+
             "\"observationWidth\":$LR_W,\"observationHeight\":$LR_H,\"scale\":$SCALE,\"frames\":$FRAMES,"+
             "\"identityPsf\":[1.0],\"normalOperatorEigenvaluesAreSquaredSingularValues\":true,\"observationSource\":\"A_ZERO_EXTENSION_SHARED_RAW_BURST\","+
             "\"interiorMask\":\"x=1..30,y=1..22; symmetric forward/residual/adjoint mask\","+
-            "\"weakSubspaceK\":$K,\"multiStartLanczos\":{\"starts\":$STARTS,\"steps\":$LANCZOS_M,"+
-            "\"candidatesPerStart\":$CANDIDATES,\"fullReorthogonalizationPasses\":2},"+
+            "\"weakSubspaceK\":$K,\"lowestEigenSolver\":{\"algorithm\":\"BLOCK_LOBPCG_WITH_TILE_BLOCK_JACOBI\",\"blockSize\":$EIGEN_BLOCK_SIZE,"+
+            "\"maximumIterations\":$EIGEN_MAX_ITERATIONS,\"tileSize\":$PRECONDITIONER_TILE_SIZE,\"preconditionerShiftFactor\":$PRECONDITIONER_SHIFT_FACTOR,"+
+            "\"relativeResidualTolerance\":$EIGEN_RELATIVE_RESIDUAL_TOLERANCE,\"absoluteResidualTolerance\":$EIGEN_ABSOLUTE_RESIDUAL_TOLERANCE},"+
             "\"slq\":{\"probes\":$SLQ_PROBES,\"coarseSteps\":$SLQ_COARSE,\"fineSteps\":$SLQ_FINE},"+
             "\"rankToleranceFactors\":${jarr(RANK_FACTORS.asIterable())},\"truthSeed\":$SEED,\"initialEstimateSeed\":${SEED+1},"+
             "\"motionFieldPhases\":[0.0,0.67,1.34,2.0100000000000002,2.68],\"motionFields\":${jmotion(fields)},"+
             "\"cg\":{\"maxIterations\":$CG_LIMIT,\"relativeGradientTolerance\":$CG_REL,\"absoluteGradientTolerance\":$CG_ABS}},"+
-            "\"systems\":$systemJson,\"principalAngles\":${jangles(angles)},"+
-            "\"rankWarning\":\"SLQ counts are stochastic estimates, not certified numerical ranks. Coarse/fine disagreement and Ritz intervals are reported; unresolved thresholds remain explicitly flagged. K was fixed before spectral analysis.\"}"
+            "\"systems\":$systemJson,\"principalAnglesStatus\":${jstr(if(subspacesConverged)"COMPUTED_FROM_CONVERGED_BLOCK_RITZ_SUBSPACES" else "WITHHELD_UNCONVERGED_BLOCK_RITZ_SUBSPACES")},\"principalAngles\":${jangles(angles)},"+
+            "\"rankWarning\":\"SLQ counts remain a separate broad-spectrum stochastic estimate, not a certified numerical rank. Low-mode residual intervals classify only the reported Ritz pairs; they do not certify the full spectrum. Principal angles are withheld unless all three block eigensolvers meet the predeclared residual test. K was fixed before spectral analysis.\"}"
         val workspace=System.getenv("GITHUB_WORKSPACE")
         val report=if(!workspace.isNullOrBlank()) File(workspace,"app/build/reports/sr-abc-3072.json")
             else File("build/reports/sr-abc-3072.json")
