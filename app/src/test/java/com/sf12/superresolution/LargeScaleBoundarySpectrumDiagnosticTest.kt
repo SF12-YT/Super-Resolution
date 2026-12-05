@@ -1,0 +1,582 @@
+package com.sf12.superresolution
+
+import java.io.File
+import kotlin.math.abs
+import kotlin.math.acos
+import kotlin.math.hypot
+import kotlin.math.max
+import kotlin.math.sqrt
+import kotlin.random.Random
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+/** Isolated 3,072-variable A/B/C diagnostic; no production reconstruction code is changed. */
+class LargeScaleBoundarySpectrumDiagnosticTest {
+    private enum class Mode { A_ZERO, B_CLAMPED, C_INTERIOR }
+
+    private companion object {
+        const val LR_W = 32
+        const val LR_H = 24
+        const val SCALE = 2
+        const val HR_W = LR_W * SCALE
+        const val HR_H = LR_H * SCALE
+        const val N = HR_W * HR_H
+        const val FRAMES = 5
+        const val K = 8
+        const val STARTS = 4
+        const val LANCZOS_M = 128
+        const val CANDIDATES = 12
+        const val SLQ_PROBES = 8
+        const val SLQ_COARSE = 48
+        const val SLQ_FINE = 72
+        const val CG_LIMIT = 120
+        const val CG_REL = 1e-7
+        const val CG_ABS = 1e-11
+        const val SEED = 20261205
+        val RANK_FACTORS = doubleArrayOf(1e-8, 1e-9, 1e-10, 1e-11)
+    }
+
+    private fun dot(a: DoubleArray, b: DoubleArray): Double {
+        require(a.size == b.size)
+        var sum = 0.0
+        for (i in a.indices) sum += a[i] * b[i]
+        return sum
+    }
+
+    private fun norm(a: DoubleArray) = sqrt(dot(a, a))
+    private fun axpy(y: DoubleArray, a: Double, x: DoubleArray) {
+        for (i in y.indices) y[i] += a * x[i]
+    }
+    private fun scale(x: DoubleArray, a: Double) = DoubleArray(x.size) { x[it] * a }
+
+    private fun motionField(width: Int, height: Int, phase: Double): SrMotionField {
+        val columns = 17
+        val rows = 13
+        val sx = (width - 1f) / (columns - 1)
+        val sy = (height - 1f) / (rows - 1)
+        val dx = FloatArray(columns * rows)
+        val dy = FloatArray(columns * rows)
+        for (gy in 0 until rows) for (gx in 0 until columns) {
+            val px = gx * sx.toDouble()
+            val py = gy * sy.toDouble()
+            val i = gy * columns + gx
+            dx[i] = (kotlin.math.sin(2.0 * Math.PI * px / 8.0 + phase) *
+                kotlin.math.cos(2.0 * Math.PI * py / 12.0 + phase * 0.35)).toFloat()
+            dy[i] = (0.6 * kotlin.math.cos(2.0 * Math.PI * px / 10.0 + phase * 0.2) *
+                kotlin.math.sin(2.0 * Math.PI * py / 9.0 + phase)).toFloat()
+        }
+        return SrMotionField(
+            sourceWidth = width, sourceHeight = height,
+            previewWidth = width, previewHeight = height,
+            originX = 0f, originY = 0f,
+            spacingX = sx, spacingY = sy,
+            columns = columns, rows = rows,
+            dxPreview = dx, dyPreview = dy,
+            confidenceValues = FloatArray(columns * rows) { 1f }
+        )
+    }
+
+    private fun sharedFields() = List(FRAMES) { motionField(LR_W, LR_H, it * 0.67) }
+
+    /** Clamped E and its exact E^T scatter-add. */
+    private class EdgeWarp(
+        private val h: Int, private val w: Int,
+        private val ys: DoubleArray, private val xs: DoubleArray
+    ) {
+        private fun clamp(i: Int, n: Int) = i.coerceIn(0, n - 1)
+        fun apply(input: DoubleArray): DoubleArray {
+            require(input.size == h * w)
+            val out = DoubleArray(h * w)
+            for (p in out.indices) {
+                val y0 = kotlin.math.floor(ys[p]).toInt()
+                val x0 = kotlin.math.floor(xs[p]).toInt()
+                val fy = ys[p] - y0
+                val fx = xs[p] - x0
+                val ya = clamp(y0, h); val yb = clamp(y0 + 1, h)
+                val xa = clamp(x0, w); val xb = clamp(x0 + 1, w)
+                out[p] = input[ya*w+xa]*(1-fy)*(1-fx) + input[ya*w+xb]*(1-fy)*fx +
+                    input[yb*w+xa]*fy*(1-fx) + input[yb*w+xb]*fy*fx
+            }
+            return out
+        }
+        fun adjoint(values: DoubleArray): DoubleArray {
+            require(values.size == h * w)
+            val out = DoubleArray(h * w)
+            for (p in values.indices) {
+                val y0 = kotlin.math.floor(ys[p]).toInt()
+                val x0 = kotlin.math.floor(xs[p]).toInt()
+                val fy = ys[p] - y0
+                val fx = xs[p] - x0
+                val ya = clamp(y0, h); val yb = clamp(y0 + 1, h)
+                val xa = clamp(x0, w); val xb = clamp(x0 + 1, w)
+                val v = values[p]
+                out[ya*w+xa] += v*(1-fy)*(1-fx)
+                out[ya*w+xb] += v*(1-fy)*fx
+                out[yb*w+xa] += v*fy*(1-fx)
+                out[yb*w+xb] += v*fy*fx
+            }
+            return out
+        }
+    }
+
+    private class Frame(
+        private val zero: FrameForwardOperator?,
+        private val edge: EdgeWarp?,
+        private val down: AreaDownsample2D,
+        val mask: DoubleArray
+    ) {
+        fun apply(x: DoubleArray): DoubleArray {
+            val raw = if (zero != null) zero.apply(x) else down.apply(requireNotNull(edge).apply(x))
+            return DoubleArray(raw.size) { raw[it] * mask[it] }
+        }
+        fun adjoint(y: DoubleArray): DoubleArray {
+            val masked = DoubleArray(y.size) { y[it] * mask[it] }
+            return if (zero != null) zero.adjoint(masked)
+                else requireNotNull(edge).adjoint(down.adjoint(masked))
+        }
+        fun maskObservation(y: DoubleArray) = DoubleArray(y.size) { y[it] * mask[it] }
+    }
+
+    private fun buildFrames(mode: Mode, fields: List<SrMotionField>): List<Frame> {
+        val down = AreaDownsample2D(HR_H, HR_W, SCALE)
+        return fields.map { field ->
+            val grid = SrMotionWarpGrid.fromMotionField(field, SCALE)
+            val mask = DoubleArray(LR_W * LR_H) { i ->
+                if (mode != Mode.C_INTERIOR) 1.0 else {
+                    val x = i % LR_W; val y = i / LR_W
+                    if (x in 1 until LR_W-1 && y in 1 until LR_H-1) 1.0 else 0.0
+                }
+            }
+            when (mode) {
+                Mode.A_ZERO, Mode.C_INTERIOR -> {
+                    val identity = SeparablePSF2D(HR_H, HR_W, doubleArrayOf(1.0), doubleArrayOf(1.0))
+                    Frame(FrameForwardOperator(grid.asBilinearWarp(), identity, down), null, down, mask)
+                }
+                Mode.B_CLAMPED -> Frame(null, EdgeWarp(HR_H, HR_W, grid.sourceY, grid.sourceX), down, mask)
+            }
+        }
+    }
+
+    private data class Evaluation(val objective: Double, val gradient: DoubleArray)
+
+    private inner class SystemModel(val mode: Mode, val frames: List<Frame>, raw: List<DoubleArray>) {
+        val observations = raw.mapIndexed { i, value -> frames[i].maskObservation(value) }
+        val measurements = frames.sumOf { it.mask.count { v -> v != 0.0 } }
+        fun normal(x: DoubleArray): DoubleArray {
+            val out = DoubleArray(N)
+            for (frame in frames) axpy(out, 1.0, frame.adjoint(frame.apply(x)))
+            return out
+        }
+        fun evaluate(x: DoubleArray): Evaluation {
+            var objective = 0.0
+            val gradient = DoubleArray(N)
+            for (i in frames.indices) {
+                val predicted = frames[i].apply(x)
+                val residual = DoubleArray(predicted.size) { predicted[it] - observations[i][it] }
+                for (v in residual) objective += 0.5 * v * v
+                axpy(gradient, 1.0, frames[i].adjoint(residual))
+            }
+            return Evaluation(objective, gradient)
+        }
+        fun parityError(i: Int, x: DoubleArray, y: DoubleArray): Double {
+            val lhs = dot(frames[i].apply(x), y)
+            val rhs = dot(x, frames[i].adjoint(y))
+            return abs(lhs-rhs) / max(1.0, max(abs(lhs), abs(rhs)))
+        }
+    }
+
+    private data class CgPoint(
+        val iteration: Int, val objective: Double, val normalizedObjective: Double,
+        val gradientNorm: Double, val normalizedGradientNorm: Double, val step: Double
+    )
+    private data class CgResult(val termination: String, val history: List<CgPoint>)
+
+    private fun runCg(model: SystemModel, initial: DoubleArray): CgResult {
+        var x = initial.copyOf()
+        var evaluation = model.evaluate(x)
+        var gradient = evaluation.gradient
+        val initialNorm = norm(gradient)
+        val target = max(CG_ABS, CG_REL * initialNorm)
+        val sqrtM = sqrt(model.measurements.toDouble())
+        val history = mutableListOf(CgPoint(0, evaluation.objective,
+            evaluation.objective/model.measurements, initialNorm, initialNorm/sqrtM, 0.0))
+        if (initialNorm <= target) return CgResult("CONVERGED", history)
+        val initialResidual = scale(gradient, -1.0)
+        var direction = initialResidual.copyOf()
+        var rr = dot(initialResidual, initialResidual)
+        var termination = "MAX_ITERATIONS"
+        for (it in 1..CG_LIMIT) {
+            val hd = model.normal(direction)
+            val curvature = dot(direction, hd)
+            if (!curvature.isFinite()) { termination = "NUMERICAL_BREAKDOWN"; break }
+            if (curvature <= 0.0) { termination = "NON_POSITIVE_CURVATURE"; break }
+            val alpha = rr / curvature
+            if (!alpha.isFinite() || alpha <= 0.0) { termination = "NUMERICAL_BREAKDOWN"; break }
+            val candidate = DoubleArray(N) { i -> x[i] + alpha * direction[i] }
+            val next = model.evaluate(candidate)
+            val allowance = 128.0 * Math.ulp(max(1.0, abs(evaluation.objective)))
+            if (next.objective > evaluation.objective + allowance) { termination = "OBJECTIVE_INCREASE"; break }
+            x = candidate
+            evaluation = next
+            gradient = next.gradient
+            val nextResidual = scale(gradient, -1.0)
+            val nextRr = dot(nextResidual, nextResidual)
+            if (!nextRr.isFinite()) { termination = "NUMERICAL_BREAKDOWN"; break }
+            val gnorm = sqrt(nextRr)
+            history += CgPoint(it, next.objective, next.objective/model.measurements,
+                gnorm, gnorm/sqrtM, alpha)
+            if (gnorm <= target) { termination = "CONVERGED"; break }
+            if (nextRr <= 0.0 || rr <= 0.0) { termination = "NUMERICAL_BREAKDOWN"; break }
+            val beta = nextRr / rr
+            if (!beta.isFinite() || beta < 0.0) { termination = "NUMERICAL_BREAKDOWN"; break }
+            direction = DoubleArray(N) { nextResidual[it] + beta * direction[it] }
+            rr = nextRr
+        }
+        return CgResult(termination, history)
+    }
+
+
+    private data class Eigen(val values: DoubleArray, val vectors: Array<DoubleArray>)
+
+    /** Implicit-shift QL eigensolver for symmetric tridiagonal Lanczos matrices. */
+    private fun tridiagonalEigen(diagonal: DoubleArray, off: DoubleArray): Eigen {
+        val n = diagonal.size
+        require(n > 0 && off.size == n-1)
+        val d = diagonal.copyOf()
+        val e = DoubleArray(n)
+        for (i in off.indices) e[i] = off[i]
+        val z = Array(n) { r -> DoubleArray(n) { c -> if (r==c) 1.0 else 0.0 } }
+        for (l in 0 until n) {
+            var iterations = 0
+            while (true) {
+                var m = l
+                while (m < n-1) {
+                    val scale = abs(d[m]) + abs(d[m+1])
+                    if (abs(e[m]) + scale == scale) break
+                    m++
+                }
+                if (m == l) break
+                check(iterations++ < 80) { "Tridiagonal QL failed at index $l" }
+                var g = (d[l+1]-d[l])/(2.0*e[l])
+                var r = hypot(g, 1.0)
+                g = d[m]-d[l]+e[l]/(g + if (g >= 0.0) r else -r)
+                var s = 1.0; var c = 1.0; var p = 0.0
+                for (i in m-1 downTo l) {
+                    val f = s*e[i]
+                    val b = c*e[i]
+                    if (abs(f)+abs(g) == 0.0) {
+                        c=1.0; s=0.0; e[i+1]=0.0
+                    } else if (abs(f) >= abs(g)) {
+                        c=g/f; r=hypot(c,1.0); e[i+1]=f*r; s=1.0/r; c*=s
+                    } else {
+                        s=f/g; r=hypot(s,1.0); e[i+1]=g*r; c=1.0/r; s*=c
+                    }
+                    g=d[i+1]-p
+                    r=(d[i]-g)*s+2.0*c*b
+                    p=s*r
+                    d[i+1]=g+p
+                    g=c*r-b
+                    for (row in 0 until n) {
+                        val zi=z[row][i]; val zj=z[row][i+1]
+                        z[row][i+1]=s*zi+c*zj
+                        z[row][i]=c*zi-s*zj
+                    }
+                }
+                d[l]-=p; e[l]=g; e[m]=0.0
+            }
+        }
+        val order=(0 until n).sortedBy { d[it] }
+        return Eigen(DoubleArray(n){d[order[it]]},
+            Array(n){r->DoubleArray(n){c->z[r][order[c]]}})
+    }
+
+    /** Cyclic Jacobi is used only on small Rayleigh-Ritz and k-by-k matrices. */
+    private fun symmetricEigen(input: Array<DoubleArray>): Eigen {
+        val n=input.size
+        val a=Array(n){input[it].copyOf()}
+        val v=Array(n){r->DoubleArray(n){c->if(r==c)1.0 else 0.0}}
+        for (sweep in 0 until 100) {
+            var largest=0.0; var scale=1.0
+            for (i in 0 until n) { scale=max(scale,abs(a[i][i])); for(j in i+1 until n) largest=max(largest,abs(a[i][j])) }
+            if (largest <= 2e-14*scale) break
+            val threshold=2e-14*scale
+            for(p in 0 until n-1) for(q in p+1 until n) {
+                val apq=a[p][q]
+                if(abs(apq)<=threshold) continue
+                val tau=(a[q][q]-a[p][p])/(2.0*apq)
+                val t=if(tau>=0.0) 1.0/(tau+hypot(tau,1.0)) else -1.0/(-tau+hypot(tau,1.0))
+                val c=1.0/hypot(1.0,t); val s=t*c
+                val app=a[p][p]; val aqq=a[q][q]
+                a[p][p]=app-t*apq; a[q][q]=aqq+t*apq; a[p][q]=0.0; a[q][p]=0.0
+                for(k in 0 until n) if(k!=p && k!=q) {
+                    val kp=a[k][p]; val kq=a[k][q]
+                    a[k][p]=c*kp-s*kq; a[p][k]=a[k][p]
+                    a[k][q]=s*kp+c*kq; a[q][k]=a[k][q]
+                }
+                for(k in 0 until n) { val kp=v[k][p]; val kq=v[k][q]; v[k][p]=c*kp-s*kq; v[k][q]=s*kp+c*kq }
+            }
+        }
+        val order=(0 until n).sortedBy { a[it][it] }
+        return Eigen(DoubleArray(n){a[order[it]][order[it]]},Array(n){r->DoubleArray(n){c->v[r][order[c]]}})
+    }
+
+    private data class Lanczos(
+        val basis: List<DoubleArray>, val diagonal: DoubleArray,
+        val off: DoubleArray, val terminalBeta: Double
+    )
+
+    /** Multi-pass full re-orthogonalized matrix-free Lanczos. */
+    private fun lanczos(op: (DoubleArray)->DoubleArray, initial: DoubleArray, steps: Int): Lanczos {
+        var q=scale(initial,1.0/norm(initial))
+        var previous=DoubleArray(q.size)
+        var previousBeta=0.0
+        val basis=ArrayList<DoubleArray>(steps)
+        val diagonal=ArrayList<Double>(steps)
+        val off=ArrayList<Double>(steps-1)
+        var terminal=0.0
+        for(step in 0 until steps) {
+            basis.add(q.copyOf())
+            val w=op(q)
+            if(step>0) axpy(w,-previousBeta,previous)
+            val alpha=dot(q,w)
+            axpy(w,-alpha,q)
+            repeat(2) { for (v in basis) axpy(w,-dot(v,w),v) }
+            val beta=norm(w)
+            diagonal.add(alpha)
+            terminal=beta
+            if(step==steps-1 || beta<=1e-14) break
+            off.add(beta)
+            previous=q
+            q=scale(w,1.0/beta)
+            previousBeta=beta
+        }
+        return Lanczos(basis,diagonal.toDoubleArray(),off.toDoubleArray(),terminal)
+    }
+
+    private data class Weak(
+        val values: DoubleArray, val residuals: DoubleArray,
+        val vectors: Array<DoubleArray>, val lowerGap: Double,
+        val upperGap: Double, val poolDimension: Int
+    )
+
+    private fun weakSubspace(model: SystemModel): Weak {
+        val candidates=mutableListOf<Pair<Double,DoubleArray>>()
+        for(startIndex in 0 until STARTS) {
+            val random=Random(SEED+1000+startIndex)
+            val start=DoubleArray(N){random.nextDouble(-1.0,1.0)}
+            val run=lanczos({x->scale(model.normal(x),-1.0)},start,LANCZOS_M)
+            val eig=tridiagonalEigen(run.diagonal,run.off)
+            val count=minOf(CANDIDATES,eig.values.size)
+            for(index in eig.values.size-count until eig.values.size) {
+                val vector=DoubleArray(N)
+                for(j in run.basis.indices) axpy(vector,eig.vectors[j][index],run.basis[j])
+                candidates += (-eig.values[index]) to vector
+            }
+        }
+        val pooled=mutableListOf<DoubleArray>()
+        for((_,candidate) in candidates.sortedBy{it.first}) {
+            val vector=candidate.copyOf()
+            repeat(2) { for(v in pooled) axpy(vector,-dot(v,vector),v) }
+            val length=norm(vector)
+            if(length>1e-8) pooled += scale(vector,1.0/length)
+        }
+        require(pooled.size>=K+1) { "Only "+pooled.size+" independent Lanczos candidates; need "+(K+1) }
+        val hp=pooled.map{model.normal(it)}
+        val projected=Array(pooled.size){r->DoubleArray(pooled.size){c->0.5*(dot(pooled[r],hp[c])+dot(pooled[c],hp[r]))}}
+        val eig=symmetricEigen(projected)
+        val values=DoubleArray(K+1){eig.values[it]}
+        val vectors=Array(K){mode->
+            val vector=DoubleArray(N)
+            for(i in pooled.indices) axpy(vector,eig.vectors[i][mode],pooled[i])
+            scale(vector,1.0/norm(vector))
+        }
+        val residuals=DoubleArray(K+1){mode->
+            val vector=DoubleArray(N)
+            for(i in pooled.indices) axpy(vector,eig.vectors[i][mode],pooled[i])
+            val unit=scale(vector,1.0/norm(vector))
+            val hv=model.normal(unit)
+            norm(DoubleArray(N){hv[it]-values[mode]*unit[it]})
+        }
+        return Weak(values,residuals,vectors,values[K-1]-values[K-2],values[K]-values[K-1],pooled.size)
+    }
+
+    private data class Node(val value: Double,val weight: Double,val residual: Double)
+    private fun nodes(run: Lanczos, normSquared: Double): List<Node> {
+        val eig=tridiagonalEigen(run.diagonal,run.off)
+        val last=run.diagonal.size-1
+        return eig.values.indices.map{i->Node(eig.values[i],normSquared*eig.vectors[0][i]*eig.vectors[0][i],run.terminalBeta*abs(eig.vectors[last][i]))}
+    }
+    private data class Probe(val coarse: List<Node>,val fine: List<Node>)
+    private data class RankLine(
+        val factor: Double,val threshold: Double,val below: Double,val ci95: Double,
+        val effectiveRank: Double,val delta: Double,val straddling: Int,
+        val envelopeLow: Double,val envelopeHigh: Double,val status: String
+    )
+    private data class RankResult(val lambdaMax: Double,val lines: List<RankLine>)
+
+    /** SLQ broadens spectral coverage; counts remain estimates, never rank certificates. */
+    private fun rankSweep(model: SystemModel): RankResult {
+        val probes=(0 until SLQ_PROBES).map { index->
+            val random=Random(SEED+3000+index)
+            val start=DoubleArray(N){if(random.nextBoolean())1.0 else -1.0}
+            val n2=dot(start,start)
+            Probe(nodes(lanczos(model::normal,start,SLQ_COARSE),n2),nodes(lanczos(model::normal,start,SLQ_FINE),n2))
+        }
+        val lambdaMax=probes.maxOf{it.fine.maxOf{node->node.value+node.residual}}
+        val lines=RANK_FACTORS.map{factor->
+            val threshold=lambdaMax*factor
+            val coarse=probes.map{p->p.coarse.filter{it.value<=threshold}.sumOf{it.weight}}
+            val fine=probes.map{p->p.fine.filter{it.value<=threshold}.sumOf{it.weight}}
+            val mean=fine.average()
+            val variance=fine.sumOf{(it-mean)*(it-mean)}/max(1,fine.size-1).toDouble()
+            val ci=2.365*sqrt(variance/fine.size)
+            val delta=abs(coarse.average()-mean)
+            val crossing=probes.flatMap{it.fine}.filter{it.value-it.residual<=threshold && it.value+it.residual>=threshold}
+            val nearest=probes.map{p->p.fine.minBy{abs(it.value-threshold)}}
+            val low=max(0.0,nearest.minOf{it.value-it.residual})
+            val high=nearest.maxOf{it.value+it.residual}
+            val unresolved=crossing.isNotEmpty() || delta>max(1.0,ci)
+            RankLine(factor,threshold,mean,ci,N.toDouble()-mean,delta,crossing.size,low,high,
+                if(unresolved)"UNRESOLVED" else "STOCHASTIC_ESTIMATE_ONLY")
+        }
+        return RankResult(lambdaMax,lines)
+    }
+
+    private data class Angles(val left: String,val right: String,val degrees: DoubleArray)
+    private fun principalAngles(a:Array<DoubleArray>,b:Array<DoubleArray>,left:String,right:String):Angles {
+        val cross=Array(K){i->DoubleArray(K){j->dot(a[i],b[j])}}
+        val gram=Array(K){i->DoubleArray(K){j->(0 until K).sumOf{r->cross[r][i]*cross[r][j]}}}
+        val eigen=symmetricEigen(gram).values
+        val cosines=eigen.map{sqrt(it.coerceIn(0.0,1.0))}.sortedDescending()
+        return Angles(left,right,DoubleArray(K){acos(cosines[it])*180.0/Math.PI})
+    }
+
+    private fun jnum(x:Double)=if(x.isFinite())java.lang.Double.toString(x) else "null"
+    private fun jstr(s:String)="\""+s+"\""
+    private fun jarr(values:Iterable<Double>)=values.joinToString(prefix="[",postfix="]"){jnum(it)}
+    private fun jweak(w:Weak):String {
+        val modes=(0..K).joinToString(prefix="[",postfix="]"){i->
+            "{\"index\":"+(i+1)+",\"eigenvalue\":"+jnum(w.values[i])+",\"explicitRitzResidual\":"+jnum(w.residuals[i])+"}"
+        }
+        return "{\"predeclaredK\":$K,\"poolDimension\":${w.poolDimension},\"lowestRitzPairs\":$modes,"+
+            "\"gapBelowLambdaK\":${jnum(w.lowerGap)},\"gapAboveLambdaK\":${jnum(w.upperGap)}}"
+    }
+    private fun jrank(lines:List<RankLine>)=lines.joinToString(prefix="[",postfix="]"){r->
+        "{\"factor\":${jnum(r.factor)},\"threshold\":${jnum(r.threshold)},"+
+            "\"estimatedEigenvaluesBelow\":${jnum(r.below)},\"countConfidence95HalfWidth\":${jnum(r.ci95)},"+
+            "\"effectiveRankEstimate\":${jnum(r.effectiveRank)},\"coarseFineCountDelta\":${jnum(r.delta)},"+
+            "\"straddlingRitzIntervalCount\":${r.straddling},\"unresolvedSpectralEnvelopeFromNearestRitz\":[${jnum(r.envelopeLow)},${jnum(r.envelopeHigh)}],"+
+            "\"status\":${jstr(r.status)}}"
+    }
+    private fun jcg(c:CgResult)=c.history.joinToString(prefix="{\"termination\":${jstr(c.termination)},\"iterations\":${c.history.last().iteration},\"trajectory\":[",postfix="]}"){p->
+        "{\"iteration\":${p.iteration},\"objective\":${jnum(p.objective)},"+
+            "\"objectivePerMeasurement\":${jnum(p.normalizedObjective)},\"gradientNorm\":${jnum(p.gradientNorm)},"+
+            "\"gradientNormPerSqrtMeasurement\":${jnum(p.normalizedGradientNorm)},\"stepSize\":${jnum(p.step)}}"
+    }
+    private fun jangles(a:List<Angles>)=a.joinToString(prefix="[",postfix="]"){
+        "{\"left\":${jstr(it.left)},\"right\":${jstr(it.right)},\"principalAnglesDegrees\":${jarr(it.degrees.asIterable())}}"
+    }
+    private fun jmotion(fields:List<SrMotionField>)=fields.mapIndexed{i,f->
+        "{\"frame\":$i,\"phase\":${jnum(i*0.67)},\"columns\":17,\"rows\":13,"+
+            "\"dxPreview\":${jarr(f.dxPreview.map{it.toDouble()})},\"dyPreview\":${jarr(f.dyPreview.map{it.toDouble()})}}"
+    }.joinToString(prefix="[",postfix="]")
+
+    @Test
+    fun `3072 variable ABC spatial motion spectrum and CG diagnostic`() {
+        val fields=sharedFields()
+        val tr=Random(SEED)
+        val truth=DoubleArray(N){tr.nextDouble(-0.8,0.8)}
+        val ir=Random(SEED+1)
+        val initial=DoubleArray(N){ir.nextDouble(-0.2,0.2)}
+        val aFrames=buildFrames(Mode.A_ZERO,fields)
+        val raw=aFrames.map{it.apply(truth)}
+        val models=listOf(
+            SystemModel(Mode.A_ZERO,aFrames,raw),
+            SystemModel(Mode.B_CLAMPED,buildFrames(Mode.B_CLAMPED,fields),raw),
+            SystemModel(Mode.C_INTERIOR,buildFrames(Mode.C_INTERIOR,fields),raw)
+        )
+        assertEquals(3840,models[0].measurements)
+        assertEquals(3840,models[1].measurements)
+        assertEquals(3300,models[2].measurements)
+
+        val pr=Random(SEED+2)
+        val px=DoubleArray(N){pr.nextDouble(-1.0,1.0)}
+        val py=DoubleArray(LR_W*LR_H){pr.nextDouble(-1.0,1.0)}
+        val parity=mutableMapOf<Mode,List<Double>>()
+        for(m in models){
+            val errors=m.frames.indices.map{m.parityError(it,px,py)}
+            assertTrue("${m.mode} frame adjoint errors=$errors",errors.maxOrNull()!!<5e-11)
+            val other=DoubleArray(N){pr.nextDouble(-1.0,1.0)}
+            val hx=m.normal(px); val hy=m.normal(other)
+            val lhs=dot(px,hy); val rhs=dot(hx,other)
+            assertTrue("${m.mode} H symmetry",abs(lhs-rhs)/max(1.0,max(abs(lhs),abs(rhs)))<1e-10)
+            assertTrue("${m.mode} H PSD",dot(px,hx)>=-1e-9)
+            assertTrue("${m.mode} deterministic normal",m.normal(px).contentEquals(hx))
+            parity[m.mode]=errors
+        }
+
+        val ranks=mutableMapOf<Mode,RankResult>()
+        val weaks=mutableMapOf<Mode,Weak>()
+        for(m in models){
+            val rank=rankSweep(m)
+            val weak=weakSubspace(m)
+            assertTrue("${m.mode} finite low eigenvalues",weak.values.all{it.isFinite()})
+            assertTrue("${m.mode} finite Ritz residuals",weak.residuals.all{it.isFinite()})
+            assertTrue("${m.mode} finite eigengaps",weak.lowerGap.isFinite()&&weak.upperGap.isFinite())
+            ranks[m.mode]=rank
+            weaks[m.mode]=weak
+        }
+
+        val cg=mutableMapOf<Mode,CgResult>()
+        for(m in models){
+            val first=runCg(m,initial)
+            val second=runCg(m,initial)
+            assertEquals("${m.mode} deterministic trajectory",first.history,second.history)
+            assertEquals("${m.mode} deterministic termination",first.termination,second.termination)
+            assertTrue("${m.mode} objective decreased",first.history.last().objective<first.history.first().objective)
+            assertTrue("${m.mode} objective non-increasing",first.history.zipWithNext().all{(x,y)->
+                y.objective<=x.objective+128.0*Math.ulp(max(1.0,abs(x.objective)))
+            })
+            assertTrue("${m.mode} positive accepted steps",first.history.drop(1).all{it.step>0.0})
+            assertTrue("${m.mode} finite CG trajectory",first.history.all{
+                it.objective.isFinite()&&it.normalizedObjective.isFinite()&&it.gradientNorm.isFinite()&&
+                    it.normalizedGradientNorm.isFinite()&&it.step.isFinite()
+            })
+            cg[m.mode]=first
+        }
+
+        val angles=listOf(
+            principalAngles(weaks.getValue(Mode.A_ZERO).vectors,weaks.getValue(Mode.B_CLAMPED).vectors,"A","B"),
+            principalAngles(weaks.getValue(Mode.A_ZERO).vectors,weaks.getValue(Mode.C_INTERIOR).vectors,"A","C"),
+            principalAngles(weaks.getValue(Mode.B_CLAMPED).vectors,weaks.getValue(Mode.C_INTERIOR).vectors,"B","C")
+        )
+        val systemJson=models.joinToString(prefix="[",postfix="]"){m->
+            val w=weaks.getValue(m.mode); val r=ranks.getValue(m.mode); val c=cg.getValue(m.mode)
+            "{\"configuration\":${jstr(m.mode.name)},\"measurements\":${m.measurements},"+
+                "\"adjointRelativeErrors\":${jarr(parity.getValue(m.mode))},\"lambdaMaxEstimate\":${jnum(r.lambdaMax)},"+
+                "\"weakSubspace\":${jweak(w)},\"rankToleranceSweep\":${jrank(r.lines)},\"cg\":${jcg(c)}}"
+        }
+        val json="{\"schema\":\"sr-abc-3072-v1\",\"configuration\":{"+
+            "\"latentWidth\":$HR_W,\"latentHeight\":$HR_H,\"latentVariables\":$N,"+
+            "\"observationWidth\":$LR_W,\"observationHeight\":$LR_H,\"scale\":$SCALE,\"frames\":$FRAMES,"+
+            "\"identityPsf\":[1.0],\"normalOperatorEigenvaluesAreSquaredSingularValues\":true,\"observationSource\":\"A_ZERO_EXTENSION_SHARED_RAW_BURST\","+
+            "\"interiorMask\":\"x=1..30,y=1..22; symmetric forward/residual/adjoint mask\","+
+            "\"weakSubspaceK\":$K,\"multiStartLanczos\":{\"starts\":$STARTS,\"steps\":$LANCZOS_M,"+
+            "\"candidatesPerStart\":$CANDIDATES,\"fullReorthogonalizationPasses\":2},"+
+            "\"slq\":{\"probes\":$SLQ_PROBES,\"coarseSteps\":$SLQ_COARSE,\"fineSteps\":$SLQ_FINE},"+
+            "\"rankToleranceFactors\":${jarr(RANK_FACTORS.asIterable())},\"truthSeed\":$SEED,\"initialEstimateSeed\":${SEED+1},"+
+            "\"motionFieldPhases\":[0.0,0.67,1.34,2.0100000000000002,2.68],\"motionFields\":${jmotion(fields)},"+
+            "\"cg\":{\"maxIterations\":$CG_LIMIT,\"relativeGradientTolerance\":$CG_REL,\"absoluteGradientTolerance\":$CG_ABS}},"+
+            "\"systems\":$systemJson,\"principalAngles\":${jangles(angles)},"+
+            "\"rankWarning\":\"SLQ counts are stochastic estimates, not certified numerical ranks. Coarse/fine disagreement and Ritz intervals are reported; unresolved thresholds remain explicitly flagged. K was fixed before spectral analysis.\"}"
+        val workspace=System.getenv("GITHUB_WORKSPACE")
+        val report=if(!workspace.isNullOrBlank()) File(workspace,"app/build/reports/sr-abc-3072.json")
+            else File("build/reports/sr-abc-3072.json")
+        report.parentFile?.mkdirs()
+        report.writeText(json,Charsets.UTF_8)
+        println("SR_ABC_3072_REPORT_PATH=${report.absolutePath}")
+        println("SR_ABC_3072_JSON=$json")
+        assertTrue("machine-readable report missing",report.isFile&&report.length()>0L)
+    }
+}
