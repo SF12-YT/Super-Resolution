@@ -967,6 +967,11 @@ class LargeScaleBoundarySpectrumDiagnosticTest {
         val minimumAdditionalRitzResidual: Double,
         val deflatedLanczosProbes: Int,
         val deflatedLanczosSteps: Int,
+        val deflatedLobpcg: Weak,
+        val deflatedLobpcgLambdaMax: Double,
+        val deflatedLobpcgConfirmedCount: Int,
+        val deflatedLobpcgBorderlineCount: Int,
+        val deflatedLobpcgMaximumLockedLeakage: Double,
         val additionalCandidates: List<DeflatedCandidate>,
         val slqThresholds: List<DeflatedThresholdLine>
     )
@@ -989,6 +994,7 @@ class LargeScaleBoundarySpectrumDiagnosticTest {
      */
     private fun deflatedNullspaceDiagnostic(
         model: SystemModel,
+        fields: List<MotionSetup>,
         locked: Array<DoubleArray>,
         lockedValues: DoubleArray,
         lockedResiduals: DoubleArray,
@@ -1064,6 +1070,31 @@ class LargeScaleBoundarySpectrumDiagnosticTest {
         val projectedPsdRayleigh = dot(projectedX, hProjectedX) /
             max(1e-30, dot(projectedX, projectedX))
 
+        val deflatedLobpcg = blockLobpcgWeakSubspace(
+            model = model,
+            fields = fields,
+            lambdaMaxEstimate = lambdaMaxEstimate,
+            lockedVectors = locked,
+            seedSalt = 9700
+        )
+        val deflatedLobpcgLeakage = deflatedLobpcg.vectors.maxOf { vector ->
+            locked.maxOf { lockedVector -> abs(dot(vector, lockedVector)) }
+        }
+        val deflatedLobpcgConfirmed = (0..K).count { index ->
+            val value = deflatedLobpcg.values[index]
+            val residual = deflatedLobpcg.residuals[index]
+            value + residual <= threshold &&
+                residual <= EIGEN_NEAR_ZERO_ABSOLUTE_RESIDUAL_TOLERANCE &&
+                deflatedLobpcg.operatorScaledResiduals[index] <=
+                    EIGEN_OPERATOR_SCALE_RESIDUAL_TOLERANCE
+        }
+        val deflatedLobpcgBorderline = (0..K).count { index ->
+            val value = deflatedLobpcg.values[index]
+            val residual = deflatedLobpcg.residuals[index]
+            value - residual <= threshold && value + residual > threshold &&
+                deflatedLobpcg.operatorScaledResiduals[index] <= 1e-6
+        }
+
         val probeCount = 8
         val lanczosSteps = 96
         val acceptedVectors = ArrayList<DoubleArray>()
@@ -1135,11 +1166,13 @@ class LargeScaleBoundarySpectrumDiagnosticTest {
             }
         }
 
-        val additionalConfirmed = additional.count { it.status == "CONFIRMED_ADDITIONAL_NEAR_ZERO" }
-        val additionalBorderline = additional.count { it.status == "BORDERLINE_ADDITIONAL_CANDIDATE" }
-        val candidateLower = lockedConfirmed + additionalConfirmed
-        val candidateUpper = candidateLower + lockedBorderline + additionalBorderline
-        val minimumAdditional = additional.minByOrNull { it.eigenvalue }
+        // The candidate bracket uses the separate locked LOBPCG solve.
+        // Deflated Lanczos remains an independent broad-spectrum cross-check.
+        val candidateLower = lockedConfirmed + deflatedLobpcgConfirmed
+        val candidateUpper = candidateLower + lockedBorderline + deflatedLobpcgBorderline
+        val minimumAdditionalIndex = deflatedLobpcg.values.indices.minByOrNull {
+            deflatedLobpcg.values[it]
+        }
 
         val slqLines = RANK_FACTORS.map { factor ->
             val currentThreshold = lambdaMaxEstimate * factor
@@ -1163,8 +1196,8 @@ class LargeScaleBoundarySpectrumDiagnosticTest {
         return DeflatedNullspace(
             lockedModeCount = locked.size,
             lockedConfirmedLowerBound = lockedConfirmed,
-            additionalConfirmedCount = additionalConfirmed,
-            additionalBorderlineCount = lockedBorderline + additionalBorderline,
+            additionalConfirmedCount = deflatedLobpcgConfirmed,
+            additionalBorderlineCount = lockedBorderline + deflatedLobpcgBorderline,
             candidateCountLowerBound = candidateLower,
             observedCandidateCountUpperBound = candidateUpper,
             globalNullityUpperBoundCertified = false,
@@ -1178,10 +1211,17 @@ class LargeScaleBoundarySpectrumDiagnosticTest {
             projectedSymmetryRelativeError = projectedSymmetryError,
             projectedPsdRayleigh = projectedPsdRayleigh,
             maxDeflatedBasisLeakage = maximumBasisLeakage,
-            minimumAdditionalRitzValue = minimumAdditional?.eigenvalue ?: Double.POSITIVE_INFINITY,
-            minimumAdditionalRitzResidual = minimumAdditional?.residual ?: Double.POSITIVE_INFINITY,
+            minimumAdditionalRitzValue = minimumAdditionalIndex?.let { deflatedLobpcg.values[it] }
+                ?: deflatedLobpcg.values[0],
+            minimumAdditionalRitzResidual = minimumAdditionalIndex?.let { deflatedLobpcg.residuals[it] }
+                ?: deflatedLobpcg.residuals[0],
             deflatedLanczosProbes = probeCount,
             deflatedLanczosSteps = lanczosSteps,
+            deflatedLobpcg = deflatedLobpcg,
+            deflatedLobpcgLambdaMax = lambdaMaxEstimate,
+            deflatedLobpcgConfirmedCount = deflatedLobpcgConfirmed,
+            deflatedLobpcgBorderlineCount = deflatedLobpcgBorderline,
+            deflatedLobpcgMaximumLockedLeakage = deflatedLobpcgLeakage,
             additionalCandidates = additional,
             slqThresholds = slqLines
         )
@@ -1257,7 +1297,7 @@ class LargeScaleBoundarySpectrumDiagnosticTest {
         val thresholds = d.slqThresholds.joinToString(prefix = "[", postfix = "]") { r ->
             """{"factor":${jnum(r.factor)},"threshold":${jnum(r.threshold)},"estimatedAdditionalEigenvaluesBelow":${jnum(r.estimatedAdditionalEigenvaluesBelow)},"confidence95HalfWidth":${jnum(r.confidence95HalfWidth)},"straddlingRitzIntervalCount":${r.straddlingIntervals},"status":${jstr(r.status)}}"""
         }
-        return """{"lockedModeCount":${d.lockedModeCount},"lockedConfirmedLowerBound":${d.lockedConfirmedLowerBound},"additionalConfirmedNearZeroCandidates":${d.additionalConfirmedCount},"additionalBorderlineCandidates":${d.additionalBorderlineCount},"observedCandidateCountLowerBound":${d.candidateCountLowerBound},"observedCandidateCountUpperBound":${d.observedCandidateCountUpperBound},"globalNullityUpperBoundCertified":${d.globalNullityUpperBoundCertified},"k8BoundaryInsideLockedNearZeroCluster":${d.k8BoundaryInsideLockedNearZeroCluster},"maxLockedDiagonalError":${jnum(d.maxLockedDiagonalError)},"maxLockedOffDiagonal":${jnum(d.maxLockedOffDiagonal)},"lockedGramEigenvalueBounds":[${jnum(d.lockedGramMinimumEigenvalue)},${jnum(d.lockedGramMaximumEigenvalue)}],"lockedSubspaceResidualFrobenius":${jnum(d.lockedSubspaceResidualFrobenius)},"projectionIdempotenceRelativeError":${jnum(d.projectionIdempotenceRelativeError)},"projectedSymmetryRelativeError":${jnum(d.projectedSymmetryRelativeError)},"projectedPsdRayleigh":${jnum(d.projectedPsdRayleigh)},"maxDeflatedLanczosBasisLeakage":${jnum(d.maxDeflatedBasisLeakage)},"minimumAdditionalRitzValue":${jnum(d.minimumAdditionalRitzValue)},"minimumAdditionalRitzResidual":${jnum(d.minimumAdditionalRitzResidual)},"deflatedLanczos":{"probes":${d.deflatedLanczosProbes},"steps":${d.deflatedLanczosSteps}},"additionalCandidates":$candidates,"deflatedSlqCrossCheck":$thresholds}"""
+        return """{"lockedModeCount":${d.lockedModeCount},"lockedConfirmedLowerBound":${d.lockedConfirmedLowerBound},"additionalConfirmedNearZeroCandidates":${d.additionalConfirmedCount},"additionalBorderlineCandidates":${d.additionalBorderlineCount},"observedCandidateCountLowerBound":${d.candidateCountLowerBound},"observedCandidateCountUpperBound":${d.observedCandidateCountUpperBound},"globalNullityUpperBoundCertified":${d.globalNullityUpperBoundCertified},"k8BoundaryInsideLockedNearZeroCluster":${d.k8BoundaryInsideLockedNearZeroCluster},"maxLockedDiagonalError":${jnum(d.maxLockedDiagonalError)},"maxLockedOffDiagonal":${jnum(d.maxLockedOffDiagonal)},"lockedGramEigenvalueBounds":[${jnum(d.lockedGramMinimumEigenvalue)},${jnum(d.lockedGramMaximumEigenvalue)}],"lockedSubspaceResidualFrobenius":${jnum(d.lockedSubspaceResidualFrobenius)},"projectionIdempotenceRelativeError":${jnum(d.projectionIdempotenceRelativeError)},"projectedSymmetryRelativeError":${jnum(d.projectedSymmetryRelativeError)},"projectedPsdRayleigh":${jnum(d.projectedPsdRayleigh)},"maxDeflatedLanczosBasisLeakage":${jnum(d.maxDeflatedBasisLeakage)},"deflatedComplementLobpcg":${jweak(d.deflatedLobpcg,d.deflatedLobpcgLambdaMax)},"deflatedLobpcgMaximumLockedLeakage":${jnum(d.deflatedLobpcgMaximumLockedLeakage)},"deflatedLobpcgConfirmedCount":${d.deflatedLobpcgConfirmedCount},"deflatedLobpcgBorderlineCount":${d.deflatedLobpcgBorderlineCount},"minimumAdditionalRitzValue":${jnum(d.minimumAdditionalRitzValue)},"minimumAdditionalRitzResidual":${jnum(d.minimumAdditionalRitzResidual)},"deflatedLanczos":{"probes":${d.deflatedLanczosProbes},"steps":${d.deflatedLanczosSteps}},"additionalCandidates":$candidates,"deflatedSlqCrossCheck":$thresholds}"""
     }
 
     private fun jcg(c:CgResult)=c.history.joinToString(prefix="{\"termination\":${jstr(c.termination)},\"iterations\":${c.history.last().iteration},\"trajectory\":[",postfix="]}"){p->
@@ -1327,7 +1367,7 @@ class LargeScaleBoundarySpectrumDiagnosticTest {
         val cModel = models.single { it.mode == Mode.C_INTERIOR }
         val cWeak = weaks.getValue(Mode.C_INTERIOR)
         val cDeflated = deflatedNullspaceDiagnostic(
-            cModel, cWeak.vectors, cWeak.values, cWeak.residuals,
+            cModel, fields, cWeak.vectors, cWeak.values, cWeak.residuals,
             ranks.getValue(Mode.C_INTERIOR).lambdaMax
         )
         assertEquals("C must retain all nine locked Ritz vectors", K + 1, cDeflated.lockedModeCount)
@@ -1349,6 +1389,12 @@ class LargeScaleBoundarySpectrumDiagnosticTest {
             cDeflated.projectedPsdRayleigh >= -1e-10)
         assertTrue("C deflated Lanczos must remain orthogonal to locked modes",
             cDeflated.maxDeflatedBasisLeakage < 1e-8)
+        assertTrue("Deflated block LOBPCG values must be finite",
+            cDeflated.deflatedLobpcg.values.all { it.isFinite() })
+        assertTrue("Deflated block LOBPCG residuals must be finite",
+            cDeflated.deflatedLobpcg.residuals.all { it.isFinite() })
+        assertTrue("Deflated block LOBPCG vectors must remain orthogonal to locked modes",
+            cDeflated.deflatedLobpcgMaximumLockedLeakage < 1e-8)
 
         val cg=mutableMapOf<Mode,CgResult>()
         for(m in models){
