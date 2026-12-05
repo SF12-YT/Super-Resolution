@@ -11,14 +11,11 @@ import kotlin.math.sqrt
 import kotlin.random.Random
 
 /** Isolated test-only A/B/C boundary experiment; production operators remain untouched. */
+private fun boundaryClamp(v: Int, n: Int) = v.coerceIn(0, n - 1)
+private fun boundaryDot(a: DoubleArray, b: DoubleArray): Double { var s=0.0; for(i in a.indices) s+=a[i]*b[i]; return s }
+
 class BoundarySupportDiagnosticTest {
     private enum class Mode { A_ZERO, B_CLAMPED, C_INTERIOR }
-    private fun clamp(v: Int, n: Int) = v.coerceIn(0, n - 1)
-    private fun dot(a: DoubleArray, b: DoubleArray): Double {
-        var s = 0.0
-        for (i in a.indices) s += a[i] * b[i]
-        return s
-    }
 
     /** Edge extension E; adjoint scatter-adds all clamped taps, implementing E^T. */
     private class EdgeWarp(private val h: Int, private val w: Int,
@@ -31,7 +28,7 @@ class BoundarySupportDiagnosticTest {
                 val y0=floor(ys[p]).toInt(); val x0=floor(xs[p]).toInt()
                 val fy=ys[p]-y0; val fx=xs[p]-x0
                 out[p] =
-                    input[clamp(y0,h)*w+clamp(x0,w)]*(1-fy)*(1-fx) +
+                    input[boundaryClamp(y0,h)*w+clamp(x0,w)]*(1-fy)*(1-fx) +
                     input[clamp(y0,h)*w+clamp(x0+1,w)]*(1-fy)*fx +
                     input[clamp(y0+1,h)*w+clamp(x0,w)]*fy*(1-fx) +
                     input[clamp(y0+1,h)*w+clamp(x0+1,w)]*fy*fx
@@ -84,7 +81,7 @@ class BoundarySupportDiagnosticTest {
             }
             return j to g
         }
-        fun parity(k:Int,x:DoubleArray,y:DoubleArray)=dot(frames[k].apply(x),y)-dot(x,frames[k].adjoint(y))
+        fun parity(k:Int,x:DoubleArray,y:DoubleArray)=boundaryDot(frames[k].apply(x),y)-dot(x,frames[k].adjoint(y))
     }
     private fun field(dx:Float,dy:Float)=SrMotionField(
         sourceWidth=4,sourceHeight=4,previewWidth=4,previewHeight=4,
@@ -165,7 +162,7 @@ class BoundarySupportDiagnosticTest {
         return hi/all
     }
 
-    @Test fun \`all three configurations preserve exact adjointness\`() {
+    @Test fun `all three configurations preserve exact adjointness\`() {
         val rng=Random(20261205);val x=DoubleArray(64){rng.nextDouble(-1.0,1.0)}
         val y=DoubleArray(16){rng.nextDouble(-1.0,1.0)}
         for(mode in Mode.values()){
