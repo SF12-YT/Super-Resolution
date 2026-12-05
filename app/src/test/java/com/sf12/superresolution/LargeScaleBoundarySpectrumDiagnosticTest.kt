@@ -817,7 +817,7 @@ class LargeScaleBoundarySpectrumDiagnosticTest {
         val operatorScaledResiduals = DoubleArray(K + 1) {
             residuals[it] / max(1e-30, lambdaMaxEstimate)
         }
-        val vectors = Array(K) { current.basis[it].vector }
+        val vectors = Array(K + 1) { current.basis[it].vector }
         val nearZeroLimit = lambdaMaxEstimate * EIGEN_NEAR_ZERO_RELATIVE_OPERATOR_THRESHOLD
         val nearZeroRitzPairCount = (0..K).count { abs(values[it]) <= nearZeroLimit }
         val ritzResidualCriteriaMet = (0..K).all { index ->
@@ -920,6 +920,264 @@ class LargeScaleBoundarySpectrumDiagnosticTest {
                 if(unresolved)"UNRESOLVED" else "STOCHASTIC_ESTIMATE_ONLY")
         }
         return RankResult(lambdaMax,lines)
+    }
+
+
+    private data class DeflatedCandidate(
+        val eigenvalue: Double,
+        val residual: Double,
+        val operatorScaledResidual: Double,
+        val independenceFraction: Double,
+        val status: String
+    )
+    private data class DeflatedThresholdLine(
+        val factor: Double,
+        val threshold: Double,
+        val estimatedAdditionalEigenvaluesBelow: Double,
+        val confidence95HalfWidth: Double,
+        val straddlingIntervals: Int,
+        val status: String
+    )
+    private data class DeflatedNullspace(
+        val lockedModeCount: Int,
+        val lockedConfirmedLowerBound: Int,
+        val additionalConfirmedCount: Int,
+        val additionalBorderlineCount: Int,
+        val candidateCountLowerBound: Int,
+        val observedCandidateCountUpperBound: Int,
+        val globalNullityUpperBoundCertified: Boolean,
+        val k8BoundaryInsideLockedNearZeroCluster: Boolean,
+        val maxLockedDiagonalError: Double,
+        val maxLockedOffDiagonal: Double,
+        val lockedGramMinimumEigenvalue: Double,
+        val lockedGramMaximumEigenvalue: Double,
+        val lockedSubspaceResidualFrobenius: Double,
+        val projectionIdempotenceRelativeError: Double,
+        val projectedSymmetryRelativeError: Double,
+        val projectedPsdRayleigh: Double,
+        val maxDeflatedBasisLeakage: Double,
+        val minimumAdditionalRitzValue: Double,
+        val minimumAdditionalRitzResidual: Double,
+        val deflatedLanczosProbes: Int,
+        val deflatedLanczosSteps: Int,
+        val additionalCandidates: List<DeflatedCandidate>,
+        val slqThresholds: List<DeflatedThresholdLine>
+    )
+
+
+    /** Orthogonal projector onto the complement of the locked Ritz vectors. */
+    private fun projectOut(input: DoubleArray, locked: Array<DoubleArray>): DoubleArray {
+        val projected = input.copyOf()
+        repeat(3) {
+            for (vector in locked) axpy(projected, -dot(vector, projected), vector)
+        }
+        return projected
+    }
+
+    /**
+     * C-only complement-space diagnostic. It locks all nine computed near-zero
+     * Ritz vectors, applies P H P matrix-free, and uses independent Lanczos
+     * probes to search for additional low modes. Candidate-count bounds are
+     * explicitly observational; this routine cannot certify global nullity.
+     */
+    private fun deflatedNullspaceDiagnostic(
+        model: SystemModel,
+        locked: Array<DoubleArray>,
+        lockedValues: DoubleArray,
+        lockedResiduals: DoubleArray,
+        lambdaMaxEstimate: Double
+    ): DeflatedNullspace {
+        require(model.mode == Mode.C_INTERIOR)
+        require(locked.size == K + 1 && lockedValues.size == locked.size)
+        require(lockedResiduals.size == locked.size)
+
+        val gram = Array(locked.size) { i ->
+            DoubleArray(locked.size) { j -> dot(locked[i], locked[j]) }
+        }
+        val gramEigen = symmetricEigen(gram)
+        var maxDiagonalError = 0.0
+        var maxOffDiagonal = 0.0
+        for (i in locked.indices) for (j in locked.indices) {
+            if (i == j) maxDiagonalError = max(maxDiagonalError, abs(gram[i][i] - 1.0))
+            else maxOffDiagonal = max(maxOffDiagonal, abs(gram[i][j]))
+        }
+
+        val hLocked = Array(locked.size) { model.normal(locked[it]) }
+        var lockedSubspaceResidualSquared = 0.0
+        for (column in locked.indices) {
+            val residual = hLocked[column].copyOf()
+            for (row in locked.indices) {
+                axpy(residual, -dot(locked[row], hLocked[column]), locked[row])
+            }
+            val residualNorm = norm(residual)
+            lockedSubspaceResidualSquared += residualNorm * residualNorm
+        }
+        val lockedSubspaceResidual = sqrt(lockedSubspaceResidualSquared)
+
+        val threshold = lambdaMaxEstimate * EIGEN_NEAR_ZERO_RELATIVE_OPERATOR_THRESHOLD
+        val lockedConfirmed = locked.indices.count { index ->
+            val value = lockedValues[index]
+            val residual = lockedResiduals[index]
+            value + residual <= threshold &&
+                residual <= EIGEN_NEAR_ZERO_ABSOLUTE_RESIDUAL_TOLERANCE &&
+                residual / max(1e-30, lambdaMaxEstimate) <= EIGEN_OPERATOR_SCALE_RESIDUAL_TOLERANCE
+        }
+        val lockedBorderline = locked.indices.count { index ->
+            val value = lockedValues[index]
+            val residual = lockedResiduals[index]
+            value - residual <= threshold && value + residual > threshold &&
+                residual / max(1e-30, lambdaMaxEstimate) <= 1e-6
+        }
+        val k8BoundaryInsideCluster =
+            lockedValues[K - 1] + lockedResiduals[K - 1] <= threshold &&
+                lockedValues[K] + lockedResiduals[K] <= threshold
+
+        val deflatedOperator: (DoubleArray) -> DoubleArray = { input ->
+            val projectedInput = projectOut(input, locked)
+            projectOut(model.normal(projectedInput), locked)
+        }
+
+        // Verify projector idempotence and the symmetry/PSD properties of P H P.
+        val checkRandom = Random(SEED + 9750)
+        val rawX = DoubleArray(N) { checkRandom.nextDouble(-1.0, 1.0) }
+        val rawY = DoubleArray(N) { checkRandom.nextDouble(-1.0, 1.0) }
+        val projectedX = projectOut(rawX, locked)
+        val projectedY = projectOut(rawY, locked)
+        val projectedTwice = projectOut(projectedX, locked)
+        val projectionIdempotenceError =
+            norm(DoubleArray(N) { projectedTwice[it] - projectedX[it] }) /
+                max(1.0, norm(projectedX))
+        val hProjectedX = deflatedOperator(projectedX)
+        val hProjectedY = deflatedOperator(projectedY)
+        val symmetryLeft = dot(projectedX, hProjectedY)
+        val symmetryRight = dot(hProjectedX, projectedY)
+        val projectedSymmetryError =
+            abs(symmetryLeft - symmetryRight) /
+                max(1.0, max(abs(symmetryLeft), abs(symmetryRight)))
+        val projectedPsdRayleigh = dot(projectedX, hProjectedX) /
+            max(1e-30, dot(projectedX, projectedX))
+
+        val probeCount = 8
+        val lanczosSteps = 96
+        val acceptedVectors = ArrayList<DoubleArray>()
+        val additional = ArrayList<DeflatedCandidate>()
+        val probeNodes = ArrayList<List<Node>>(probeCount)
+        var maximumBasisLeakage = 0.0
+
+        for (probeIndex in 0 until probeCount) {
+            val random = Random(SEED + 9800 + probeIndex)
+            val raw = DoubleArray(N) { if (random.nextBoolean()) 1.0 else -1.0 }
+            val start = projectOut(raw, locked)
+            val startNorm = norm(start)
+            check(startNorm > 1e-12 && startNorm.isFinite()) {
+                "Deflated Lanczos probe collapsed after projection"
+            }
+            val run = lanczos(deflatedOperator, start, lanczosSteps)
+            probeNodes += nodes(run, dot(start, start))
+
+            for (basisVector in run.basis) {
+                for (lockedVector in locked) {
+                    maximumBasisLeakage = max(maximumBasisLeakage, abs(dot(basisVector, lockedVector)))
+                }
+            }
+
+            val projectedEigen = tridiagonalEigen(run.diagonal, run.off)
+            val candidateLimit = minOf(16, projectedEigen.values.size)
+            for (ritzIndex in 0 until candidateLimit) {
+                if (acceptedVectors.size >= 24) break
+                val rawRitz = DoubleArray(N)
+                for (basisIndex in run.basis.indices) {
+                    axpy(rawRitz, projectedEigen.vectors[basisIndex][ritzIndex], run.basis[basisIndex])
+                }
+                val projectedRitz = projectOut(rawRitz, locked)
+                val originalNorm = norm(projectedRitz)
+                if (!originalNorm.isFinite() || originalNorm <= 1e-12) continue
+
+                val independent = projectedRitz.copyOf()
+                repeat(2) {
+                    for (accepted in acceptedVectors) {
+                        axpy(independent, -dot(accepted, independent), accepted)
+                    }
+                }
+                val independentNorm = norm(independent)
+                val independenceFraction = independentNorm / originalNorm
+                if (!independenceFraction.isFinite() || independenceFraction <= 1e-3) continue
+
+                val vector = scale(independent, 1.0 / independentNorm)
+                val normal = deflatedOperator(vector)
+                val eigenvalue = dot(vector, normal)
+                val residual = norm(DoubleArray(N) { i -> normal[i] - eigenvalue * vector[i] })
+                val scaledResidual = residual / max(1e-30, lambdaMaxEstimate)
+                if (!eigenvalue.isFinite() || !residual.isFinite() || scaledResidual > 1e-4) continue
+
+                val lower = eigenvalue - residual
+                val upper = eigenvalue + residual
+                val status = when {
+                    upper <= threshold &&
+                        residual <= EIGEN_NEAR_ZERO_ABSOLUTE_RESIDUAL_TOLERANCE &&
+                        scaledResidual <= EIGEN_OPERATOR_SCALE_RESIDUAL_TOLERANCE ->
+                        "CONFIRMED_ADDITIONAL_NEAR_ZERO"
+                    lower <= threshold && scaledResidual <= 1e-6 ->
+                        "BORDERLINE_ADDITIONAL_CANDIDATE"
+                    else -> "ABOVE_NEAR_ZERO_ENVELOPE"
+                }
+                acceptedVectors += vector
+                additional += DeflatedCandidate(
+                    eigenvalue, residual, scaledResidual, independenceFraction, status
+                )
+            }
+        }
+
+        val additionalConfirmed = additional.count { it.status == "CONFIRMED_ADDITIONAL_NEAR_ZERO" }
+        val additionalBorderline = additional.count { it.status == "BORDERLINE_ADDITIONAL_CANDIDATE" }
+        val candidateLower = lockedConfirmed + additionalConfirmed
+        val candidateUpper = candidateLower + lockedBorderline + additionalBorderline
+        val minimumAdditional = additional.minByOrNull { it.eigenvalue }
+
+        val slqLines = RANK_FACTORS.map { factor ->
+            val currentThreshold = lambdaMaxEstimate * factor
+            val estimates = probeNodes.map { probe ->
+                probe.filter { it.value <= currentThreshold }.sumOf { it.weight }
+            }
+            val mean = estimates.average()
+            val variance = estimates.sumOf { (it - mean) * (it - mean) } /
+                max(1, estimates.size - 1).toDouble()
+            val confidence = 2.365 * sqrt(variance / estimates.size)
+            val straddling = probeNodes.sumOf { probe ->
+                probe.count { it.value - it.residual <= currentThreshold &&
+                    it.value + it.residual >= currentThreshold }
+            }
+            DeflatedThresholdLine(
+                factor, currentThreshold, mean, confidence, straddling,
+                if (straddling > 0) "UNRESOLVED" else "STOCHASTIC_ESTIMATE_ONLY"
+            )
+        }
+
+        return DeflatedNullspace(
+            lockedModeCount = locked.size,
+            lockedConfirmedLowerBound = lockedConfirmed,
+            additionalConfirmedCount = additionalConfirmed,
+            additionalBorderlineCount = lockedBorderline + additionalBorderline,
+            candidateCountLowerBound = candidateLower,
+            observedCandidateCountUpperBound = candidateUpper,
+            globalNullityUpperBoundCertified = false,
+            k8BoundaryInsideLockedNearZeroCluster = k8BoundaryInsideCluster,
+            maxLockedDiagonalError = maxDiagonalError,
+            maxLockedOffDiagonal = maxOffDiagonal,
+            lockedGramMinimumEigenvalue = gramEigen.values.minOrNull() ?: Double.NaN,
+            lockedGramMaximumEigenvalue = gramEigen.values.maxOrNull() ?: Double.NaN,
+            lockedSubspaceResidualFrobenius = lockedSubspaceResidual,
+            projectionIdempotenceRelativeError = projectionIdempotenceError,
+            projectedSymmetryRelativeError = projectedSymmetryError,
+            projectedPsdRayleigh = projectedPsdRayleigh,
+            maxDeflatedBasisLeakage = maximumBasisLeakage,
+            minimumAdditionalRitzValue = minimumAdditional?.eigenvalue ?: Double.POSITIVE_INFINITY,
+            minimumAdditionalRitzResidual = minimumAdditional?.residual ?: Double.POSITIVE_INFINITY,
+            deflatedLanczosProbes = probeCount,
+            deflatedLanczosSteps = lanczosSteps,
+            additionalCandidates = additional,
+            slqThresholds = slqLines
+        )
     }
 
     private data class Angles(val left: String,val right: String,val degrees: DoubleArray)
