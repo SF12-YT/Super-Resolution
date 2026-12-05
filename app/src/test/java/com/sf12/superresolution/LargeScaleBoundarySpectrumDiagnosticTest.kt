@@ -1418,7 +1418,7 @@ class LargeScaleBoundarySpectrumDiagnosticTest {
             "\"rankToleranceFactors\":${jarr(RANK_FACTORS.asIterable())},\"truthSeed\":$SEED,\"initialEstimateSeed\":${SEED+1},"+
             "\"motionFieldPhases\":[0.0,0.67,1.34,2.0100000000000002,2.68],\"motionFields\":${jmotion(fields)},"+
             "\"cg\":{\"maxIterations\":$CG_LIMIT,\"relativeGradientTolerance\":$CG_REL,\"absoluteGradientTolerance\":$CG_ABS}},"+
-            "\"systems\":$systemJson,\"cDeflatedNullspace\":\${jdeflated(cDeflated)},\"principalAnglesStatus\":${jstr(anglesStatus)},\"principalAngles\":${jangles(angles)},\"principalAnglesWithheldComparisons\":${withheldAngleComparisons.joinToString(prefix="[",postfix="]"){jstr(it)}},"+
+            "\"systems\":$systemJson,\"cDeflatedNullspace\":${jdeflated(cDeflated)},\"principalAnglesStatus\":${jstr(anglesStatus)},\"principalAngles\":${jangles(angles)},\"principalAnglesWithheldComparisons\":${withheldAngleComparisons.joinToString(prefix="[",postfix="]"){jstr(it)}},"+
             "\"rankWarning\":\"SLQ counts remain separate broad-spectrum stochastic estimates, not certified numerical ranks. C has near-zero Ritz pairs but the residual intervals do not separate the predeclared K=8 subspace from the next Ritz pair; C principal-angle comparisons are withheld. A/B principal angles are provisional diagnostics based on residual-separated K-subspaces, not exact rank or subspace certificates. K was fixed before spectral analysis.\"}"
         val workspace=System.getenv("GITHUB_WORKSPACE")
         val report=if(!workspace.isNullOrBlank()) File(workspace,"app/build/reports/sr-abc-3072.json")
