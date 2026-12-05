@@ -285,4 +285,166 @@ class ExperimentalMultiFrameConjugateGradientTest {
         assertTrue(first.solution.all { it.isFinite() })
     }
 
+    private fun spatiallyVaryingField(
+        width: Int,
+        height: Int,
+        phase: Double
+    ): SrMotionField {
+        val columns = 17
+        val rows = 13
+        val spacingX = (width - 1f) / (columns - 1)
+        val spacingY = (height - 1f) / (rows - 1)
+        val dx = FloatArray(columns * rows)
+        val dy = FloatArray(columns * rows)
+        for (gy in 0 until rows) {
+            val py = gy * spacingY.toDouble()
+            for (gx in 0 until columns) {
+                val px = gx * spacingX.toDouble()
+                val index = gy * columns + gx
+                dx[index] = (
+                    kotlin.math.sin(2.0 * kotlin.math.PI * px / 8.0 + phase) *
+                        kotlin.math.cos(2.0 * kotlin.math.PI * py / 12.0 + phase * 0.35)
+                    ).toFloat()
+                dy[index] = (
+                    0.6 * kotlin.math.cos(2.0 * kotlin.math.PI * px / 10.0 + phase * 0.2) *
+                        kotlin.math.sin(2.0 * kotlin.math.PI * py / 9.0 + phase)
+                    ).toFloat()
+            }
+        }
+        return SrMotionField(
+            sourceWidth = width, sourceHeight = height,
+            previewWidth = width, previewHeight = height,
+            originX = 0f, originY = 0f,
+            spacingX = spacingX, spacingY = spacingY,
+            columns = columns, rows = rows,
+            dxPreview = dx, dyPreview = dy,
+            confidenceValues = FloatArray(columns * rows) { 1f }
+        )
+    }
+
+    private fun highFrequencyPattern(width: Int, height: Int, kind: String): DoubleArray =
+        DoubleArray(width * height) { index ->
+            val x = index % width
+            val y = index / width
+            when (kind) {
+                "horizontal" -> if (x % 2 == 0) 1.0 else -1.0
+                "vertical" -> if (y % 2 == 0) 1.0 else -1.0
+                "checkerboard" -> if ((x + y) % 2 == 0) 1.0 else -1.0
+                else -> throw IllegalArgumentException("Unknown pattern: $kind")
+            }
+        }
+
+    private fun interiorEnergy(values: DoubleArray, width: Int, height: Int, border: Int): Double {
+        var energy = 0.0
+        for (y in border until height - border) {
+            for (x in border until width - border) {
+                val value = values[y * width + x]
+                energy += value * value
+            }
+        }
+        return energy
+    }
+
+    @Test
+    fun `spatially varying motion restores interior observability for Nyquist patterns`() {
+        val width = 32
+        val height = 24
+        val constantHarness = ExperimentalMultiFrameSolverHarness(
+            listOf(largerField(0.25f, -0.125f, width, height)),
+            listOf(DoubleArray(width * height)), 2
+        )
+        val varyingHarness = ExperimentalMultiFrameSolverHarness(
+            listOf(spatiallyVaryingField(width, height, 0.0)),
+            listOf(DoubleArray(width * height)), 2
+        )
+        val latentWidth = width * 2
+        val latentHeight = height * 2
+
+        for (kind in listOf("horizontal", "vertical", "checkerboard")) {
+            val pattern = highFrequencyPattern(latentWidth, latentHeight, kind)
+            val constantOutput = constantHarness.predict(0, pattern)
+            val varyingOutput = varyingHarness.predict(0, pattern)
+            val constantEnergy = dot(constantOutput, constantOutput)
+            val varyingEnergy = dot(varyingOutput, varyingOutput)
+            val constantInterior = interiorEnergy(constantOutput, width, height, border = 2)
+            val varyingInterior = interiorEnergy(varyingOutput, width, height, border = 2)
+
+            assertTrue("$kind constant-shift response must be nonzero at boundaries", constantEnergy > 0.0)
+            assertTrue(
+                "$kind constant-shift interior should cancel: interior=$constantInterior total=$constantEnergy",
+                constantInterior <= constantEnergy * 1e-10
+            )
+            assertTrue("$kind varying-motion response must be nonzero", varyingEnergy > 0.0)
+            assertTrue(
+                "$kind varying motion should make the pattern observable in the interior: " +
+                    "interior=$varyingInterior total=$varyingEnergy",
+                varyingInterior > varyingEnergy * 0.1
+            )
+            assertTrue(
+                "$kind varying motion should increase total response energy",
+                varyingEnergy > constantEnergy * 2.0
+            )
+        }
+    }
+
+    @Test
+    fun `CG geometry comparison remains finite for constant and spatially varying motion`() {
+        val width = 32
+        val height = 24
+        val constantFields = listOf(
+            largerField(0f, 0f, width, height),
+            largerField(0.25f, -0.125f, width, height),
+            largerField(-0.2f, 0.15f, width, height),
+            largerField(0.375f, 0.25f, width, height),
+            largerField(-0.3125f, -0.1875f, width, height)
+        )
+        val varyingFields = List(5) { index ->
+            spatiallyVaryingField(width, height, index * 0.67)
+        }
+        val latentSize = width * height * 4
+        val random = Random(20261206)
+        val truth = DoubleArray(latentSize) { random.nextDouble(-0.8, 0.8) }
+        val initial = DoubleArray(latentSize) { random.nextDouble(-0.2, 0.2) }
+
+        fun runGeometry(fields: List<SrMotionField>): ExperimentalMultiFrameConjugateGradient.Result {
+            val emptyObservations = List(fields.size) { DoubleArray(width * height) }
+            val generator = ExperimentalMultiFrameSolverHarness(fields, emptyObservations, 2)
+            val observations = fields.indices.map { generator.predict(it, truth) }
+            val harness = ExperimentalMultiFrameSolverHarness(fields, observations, 2)
+            return ExperimentalMultiFrameConjugateGradient(harness).solve(
+                initial, maxIterations = 120,
+                relativeGradientTolerance = 1e-7,
+                absoluteGradientTolerance = 1e-11
+            )
+        }
+
+        val constantResult = runGeometry(constantFields)
+        val varyingResult = runGeometry(varyingFields)
+        for ((label, result) in listOf("constant" to constantResult, "varying" to varyingResult)) {
+            assertTrue("$label geometry should descend", result.finalObjective < result.initialObjective)
+            assertTrue("$label geometry should reduce gradient",
+                result.finalGradientNorm < result.initialGradientNorm)
+            assertTrue("$label geometry objective must be finite",
+                result.history.all { it.objective.isFinite() })
+            assertTrue("$label geometry gradients and steps must be finite",
+                result.history.all { it.gradientNorm.isFinite() && it.stepSize.isFinite() })
+            assertTrue("$label geometry accepted steps must be positive",
+                result.history.drop(1).all { it.stepSize > 0.0 })
+            assertTrue("$label geometry objective must be non-increasing",
+                result.history.zipWithNext().all { (a, b) ->
+                    b.objective <= a.objective + 128.0 * Math.ulp(maxOf(1.0, abs(a.objective)))
+                })
+        }
+
+        println(
+            "CG_GEOMETRY_DIAGNOSTIC " +
+                "constant_iterations=${constantResult.iterations} " +
+                "constant_termination=${constantResult.termination} " +
+                "constant_relative_gradient=${constantResult.finalGradientNorm / constantResult.initialGradientNorm} " +
+                "varying_iterations=${varyingResult.iterations} " +
+                "varying_termination=${varyingResult.termination} " +
+                "varying_relative_gradient=${varyingResult.finalGradientNorm / varyingResult.initialGradientNorm}"
+        )
+    }
+
 }
