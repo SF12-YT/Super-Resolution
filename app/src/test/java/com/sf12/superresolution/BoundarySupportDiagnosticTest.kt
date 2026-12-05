@@ -116,11 +116,11 @@ class BoundarySupportDiagnosticTest {
         val n=m.n; val a=Array(n){DoubleArray(n)}; val v=Array(n){r->DoubleArray(n){c->if(r==c)1.0 else 0.0}}
         for(c in 0 until n) { val e=DoubleArray(n);e[c]=1.0;val col=m.normal(e);for(r in 0 until n)a[r][c]=col[r] }
         for(r in 0 until n) for(c in r+1 until n) {val z=(a[r][c]+a[c][r])*.5;a[r][c]=z;a[c][r]=z}
-        repeat(100000) {
+        for (sweep in 0 until 100000) {
             var p=0;var q=1;var largest=0.0
             for(i in 0 until n)for(j in i+1 until n)if(abs(a[i][j])>largest){largest=abs(a[i][j]);p=i;q=j}
             var scale=1.0;for(i in 0 until n)scale=maxOf(scale,abs(a[i][i]))
-            if(largest<2e-14*scale)return@repeat
+            if(largest<2e-14*scale) break
             val tau=(a[q][q]-a[p][p])/(2*a[p][q])
             val t=if(tau>=0)1/(tau+sqrt(1+tau*tau)) else -1/(-tau+sqrt(1+tau*tau))
             val c=1/sqrt(1+t*t);val s=t*c;val ap=a[p][p];val aq=a[q][q];val x=a[p][q]
