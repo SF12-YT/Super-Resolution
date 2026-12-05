@@ -793,6 +793,176 @@ private data class ModularPrimeRank(
         )
     }
 
+
+    private data class LiftedSingularRitz(
+        val check: SingularRitzCheck, val leftVector: DoubleArray, val rightVector: DoubleArray
+    )
+    private data class ThickRestartIteration(
+        val restart: Int, val projectedDimension: Int,
+        val smallestRitzPairs: List<SingularRitzCheck>, val appendedCorrectionPairs: Int,
+        val maximumRelativeChangeFromPreviousRestart: Double?
+    )
+    private data class ThickRestartedGolubKahanDiagnostic(
+        val rows: Int, val columns: Int, val startingSeed: Int,
+        val requestedInitialKrylovPairs: Int, val actualInitialKrylovPairs: Int,
+        val requestedRestarts: Int, val actualRestarts: Int, val retainedRitzPairs: Int,
+        val maximumBasisOrthogonalityLeakage: Double, val initialCompatibleLeftVectorNorm: Double,
+        val rowSpacePreservedByConstruction: Boolean, val iterations: List<ThickRestartIteration>,
+        val weakestRitzPairsConverged: Boolean, val stableAcrossLastRestarts: Boolean,
+        val relativeResidualTolerance: Double, val relativeStabilityTolerance: Double
+    )
+    private fun projectedMeasurementCore(
+        rows: List<MeasurementRow>, leftBasis: List<DoubleArray>, rightBasis: List<DoubleArray>
+    ): Array<DoubleArray> {
+        val core = Array(leftBasis.size) { DoubleArray(rightBasis.size) }
+        for (column in rightBasis.indices) {
+            val applied = sparseMeasurementApply(rows, rightBasis[column])
+            for (row in leftBasis.indices) core[row][column] = dot(leftBasis[row], applied)
+        }
+        return core
+    }
+    private fun liftSingularRitzPairs(
+        rows: List<MeasurementRow>, columnCount: Int,
+        leftBasis: List<DoubleArray>, rightBasis: List<DoubleArray>,
+        core: Array<DoubleArray>, svd: SmallCoreSvd, requestedPairs: Int
+    ): List<LiftedSingularRitz> {
+        val result = ArrayList<LiftedSingularRitz>(requestedPairs)
+        for (index in 0 until min(requestedPairs, svd.singularValues.size)) {
+            val sigma = svd.singularValues[index]
+            if (!(sigma > 1e-300 && sigma.isFinite())) continue
+            val rightCoefficients = DoubleArray(rightBasis.size) { svd.rightVectors[it][index] }
+            val leftCoefficients = DoubleArray(leftBasis.size) { row ->
+                var value = 0.0
+                for (column in rightBasis.indices) value += core[row][column] * rightCoefficients[column]
+                value / sigma
+            }
+            val u = DoubleArray(rows.size)
+            for (i in leftBasis.indices) axpy(u, leftCoefficients[i], leftBasis[i])
+            val v = DoubleArray(columnCount)
+            for (i in rightBasis.indices) axpy(v, rightCoefficients[i], rightBasis[i])
+            val rLeft = sparseMeasurementApply(rows, v)
+            axpy(rLeft, -sigma, u)
+            val rRight = sparseMeasurementAdjoint(rows, u, columnCount)
+            axpy(rRight, -sigma, v)
+            val nl = norm(rLeft)
+            val nr = norm(rRight)
+            result += LiftedSingularRitz(
+                SingularRitzCheck(sigma, nl, nr, hypot(nl, nr) / max(1e-300, sigma)), u, v
+            )
+        }
+        return result
+    }
+    /**
+     * Compatible-left-start thick restart on A_C/A_C^T. u0=A_C z lies in range(A_C);
+     * v1=A_C^T u0 lies in range(A_C^T). Later vectors are operator residuals or
+     * linear combinations, preserving the relevant row spaces without a nullspace projector.
+     */
+    private fun thickRestartedGolubKahanDiagnostic(
+        rows: List<MeasurementRow>, columnCount: Int,
+        initialKrylovPairs: Int = 72, restartCount: Int = 5,
+        retainedPairs: Int = 12, reportedWeakPairs: Int = 8
+    ): ThickRestartedGolubKahanDiagnostic {
+        require(rows.isNotEmpty() && columnCount > 0 && initialKrylovPairs > retainedPairs)
+        require(restartCount > 0 && retainedPairs >= reportedWeakPairs && reportedWeakPairs > 0)
+        val seed = SEED + 24002
+        val random = Random(seed)
+        val initialRight = DoubleArray(columnCount) { random.nextDouble(-1.0, 1.0) }
+        val compatibleLeft = sparseMeasurementApply(rows, initialRight)
+        val compatibleLeftNorm = norm(compatibleLeft)
+        require(compatibleLeftNorm > 0.0 && compatibleLeftNorm.isFinite())
+        val leftBasis = mutableListOf(scale(compatibleLeft, 1.0 / compatibleLeftNorm))
+        val firstRight = sparseMeasurementAdjoint(rows, leftBasis[0], columnCount)
+        val firstRightNorm = norm(firstRight)
+        require(firstRightNorm > 0.0 && firstRightNorm.isFinite())
+        val rightBasis = mutableListOf(scale(firstRight, 1.0 / firstRightNorm))
+        var maximumLeakage = 0.0
+        var actualInitialPairs = 1
+        for (step in 1 until initialKrylovPairs) {
+            val rLeft = sparseMeasurementApply(rows, rightBasis.last())
+            maximumLeakage = max(maximumLeakage, reorthogonalize(rLeft, leftBasis))
+            val nl = norm(rLeft)
+            if (!(nl > 1e-13 && nl.isFinite())) break
+            val nextLeft = scale(rLeft, 1.0 / nl)
+            val rRight = sparseMeasurementAdjoint(rows, nextLeft, columnCount)
+            maximumLeakage = max(maximumLeakage, reorthogonalize(rRight, rightBasis))
+            val nr = norm(rRight)
+            if (!(nr > 1e-13 && nr.isFinite())) break
+            leftBasis += nextLeft
+            rightBasis += scale(rRight, 1.0 / nr)
+            actualInitialPairs++
+        }
+        val residualTolerance = 1e-6
+        val stabilityTolerance = 1e-3
+        val history = mutableListOf<ThickRestartIteration>()
+        var previousSmallest: List<Double>? = null
+        var actualRestarts = 0
+        for (restart in 0..restartCount) {
+            val core = projectedMeasurementCore(rows, leftBasis, rightBasis)
+            val svd = oneSidedJacobiSvd(core)
+            check(svd.converged) { "Thick-restarted projected-core Jacobi SVD did not converge" }
+            val lifted = liftSingularRitzPairs(
+                rows, columnCount, leftBasis, rightBasis, core, svd, retainedPairs
+            )
+            check(lifted.size >= reportedWeakPairs) {
+                "Thick-restarted projection produced too few finite singular Ritz pairs"
+            }
+            val weakest = lifted.take(reportedWeakPairs).map { it.check }
+            val currentValues = weakest.map { it.singularValueRitz }
+            val relativeChange = previousSmallest?.let { previous ->
+                var largest = 0.0
+                for (i in 0 until min(previous.size, currentValues.size)) {
+                    largest = max(largest, abs(currentValues[i] - previous[i]) /
+                        max(1e-300, max(abs(currentValues[i]), abs(previous[i]))))
+                }
+                largest
+            }
+            if (restart == restartCount) {
+                history += ThickRestartIteration(restart, rightBasis.size, weakest, 0, relativeChange)
+                break
+            }
+            val retained = lifted.take(retainedPairs)
+            val restartedLeft = retained.map { it.leftVector.copyOf() }.toMutableList()
+            val restartedRight = retained.map { it.rightVector.copyOf() }.toMutableList()
+            var appended = 0
+            for (pair in retained) {
+                val rLeft = sparseMeasurementApply(rows, pair.rightVector)
+                axpy(rLeft, -pair.check.singularValueRitz, pair.leftVector)
+                maximumLeakage = max(maximumLeakage, reorthogonalize(rLeft, restartedLeft))
+                val rRight = sparseMeasurementAdjoint(rows, pair.leftVector, columnCount)
+                axpy(rRight, -pair.check.singularValueRitz, pair.rightVector)
+                maximumLeakage = max(maximumLeakage, reorthogonalize(rRight, restartedRight))
+                val nl = norm(rLeft)
+                val nr = norm(rRight)
+                if (nl > 1e-12 && nr > 1e-12 && nl.isFinite() && nr.isFinite()) {
+                    restartedLeft += scale(rLeft, 1.0 / nl)
+                    restartedRight += scale(rRight, 1.0 / nr)
+                    appended++
+                }
+            }
+            history += ThickRestartIteration(restart, rightBasis.size, weakest, appended, relativeChange)
+            previousSmallest = currentValues
+            if (appended == 0) break
+            leftBasis.clear()
+            leftBasis.addAll(restartedLeft)
+            rightBasis.clear()
+            rightBasis.addAll(restartedRight)
+            actualRestarts++
+        }
+        val finalPairs = history.last().smallestRitzPairs
+        val transitions = history.drop(1).takeLast(2)
+        val stable = transitions.size == 2 && transitions.all {
+            val delta = it.maximumRelativeChangeFromPreviousRestart
+            delta != null && delta <= stabilityTolerance
+        }
+        return ThickRestartedGolubKahanDiagnostic(
+            rows.size, columnCount, seed, initialKrylovPairs, actualInitialPairs,
+            restartCount, actualRestarts, retainedPairs, maximumLeakage, compatibleLeftNorm,
+            true, history, finalPairs.all { it.relativeTwoSidedResidual <= residualTolerance },
+            stable, residualTolerance, stabilityTolerance
+        )
+    }
+
+
     /** Deterministic maximum matching plus a Konig minimum-vertex-cover certificate. */
     private fun structuralRankCheck(
         rowsByFrame: List<List<MeasurementRow>>,
@@ -2654,7 +2824,19 @@ private fun jgolubKahan(d: GolubKahanDiagnostic): String {
     return """{"rows":${d.rows},"columns":${d.columns},"steps":${d.steps},"startingSeed":${d.startingSeed},"method":"FULLY_REORTHOGONALIZED_GOLUB_KAHAN_ON_A_C","reorthogonalization":"two-pass modified Gram-Schmidt on left and right bases","maximumBasisOrthogonalityLeakage":${jnum(d.maximumBasisOrthogonalityLeakage)},"projectedCoreShape":[${d.steps + 1},${d.steps}],"projectedCoreOffBidiagonalRelativeFrobenius":${jnum(d.projectedCoreOffBidiagonalRelativeFrobenius)},"projectedCoreSvd":"one-sided Jacobi rotations directly on the rectangular projected core; A_C^T A_C is never formed","oneSidedJacobiSweeps":${d.oneSidedJacobiSweeps},"oneSidedJacobiConverged":${d.oneSidedJacobiConverged},"projectedSingularValueMaximum":${jnum(d.projectedSingularValueMaximum)},"smallestRitzPairs":$pairs,"weakestRitzPairsConverged":${d.weakestRitzPairsConverged},"relativeResidualTolerance":${d.relativeResidualTolerance},"interpretation":"These are 256-step projected singular-value Ritz estimates with direct two-sided residual checks. If weakestRitzPairsConverged is false, the truncated bidiagonalization has not resolved the smallest nonzero singular values; its smallest projected Ritz value is not a certified estimate or bound for sigma_min(A_C), and it does not change the exact rank certificate."}"""
 }
 
-private fun jstructuralRank(s: StructuralRankCheck): String {
+
+    private fun jthickRestartedGolubKahan(d: ThickRestartedGolubKahanDiagnostic): String {
+        val history = d.iterations.joinToString(prefix = "[", postfix = "]") { step ->
+            val pairs = step.smallestRitzPairs.joinToString(prefix = "[", postfix = "]") { p ->
+                """{"singularValueRitz":${jnum(p.singularValueRitz)},"leftResidualNorm":${jnum(p.leftResidualNorm)},"rightResidualNorm":${jnum(p.rightResidualNorm)},"relativeTwoSidedResidual":${jnum(p.relativeTwoSidedResidual)}}"""
+            }
+            val change = step.maximumRelativeChangeFromPreviousRestart?.let { jnum(it) } ?: "null"
+            """{"restart":${step.restart},"projectedDimension":${step.projectedDimension},"appendedCorrectionPairs":${step.appendedCorrectionPairs},"maximumRelativeChangeFromPreviousRestart":$change,"smallestRitzPairs":$pairs}"""
+        }
+        return """{"rows":${d.rows},"columns":${d.columns},"startingSeed":${d.startingSeed},"requestedInitialKrylovPairs":${d.requestedInitialKrylovPairs},"actualInitialKrylovPairs":${d.actualInitialKrylovPairs},"requestedRestarts":${d.requestedRestarts},"actualRestarts":${d.actualRestarts},"retainedRitzPairs":${d.retainedRitzPairs},"maximumBasisOrthogonalityLeakage":${jnum(d.maximumBasisOrthogonalityLeakage)},"initialCompatibleLeftVectorNorm":${jnum(d.initialCompatibleLeftVectorNorm)},"rowSpacePreservedByConstruction":${d.rowSpacePreservedByConstruction},"initialization":"u0=normalize(A_C z); v1=normalize(A_C^T u0), u0 in range(A_C)","rightSpaceInvariant":"right vectors are A_C^T images or row-space combinations and A_C^T residuals; no numerical nullspace projector is assembled","method":"THICK_RESTARTED_TWO_SIDED_RESIDUAL_EXPANSION_WITH_REFINED_PROJECTED_CORE_SVD","operatorApplication":"direct A_C and A_C^T; no global A_C^T A_C formation","relativeResidualTolerance":${d.relativeResidualTolerance},"relativeStabilityTolerance":${d.relativeStabilityTolerance},"weakestRitzPairsConverged":${d.weakestRitzPairsConverged},"stableAcrossLastRestarts":${d.stableAcrossLastRestarts},"iterations":$history,"interpretation":"Unresolved unless both original-operator residuals pass the two-sided tolerance and weakest Ritz values are stable across the last restarts; no smallest-nonzero singular value is inferred from projected values alone."}"""
+    }
+
+    private fun jstructuralRank(s: StructuralRankCheck): String {
     val primeResults = s.modularRankCertificate.primeResults.joinToString(
         prefix = "[", postfix = "]"
     ) { r ->
@@ -2776,6 +2958,30 @@ private fun jcombined54(d: Combined54Check): String {
         )
         val cMeasurementRows = measurementRows(Mode.C_INTERIOR, fields).flatten()
         val cGolubKahan = golubKahanDiagnostic(cMeasurementRows, N, steps = 256)
+        val cThickRestartedGolubKahan = thickRestartedGolubKahanDiagnostic(
+            cMeasurementRows, N, initialKrylovPairs = 72, restartCount = 5,
+            retainedPairs = 12, reportedWeakPairs = 8
+        )
+        assertEquals("C thick-restarted measurement-row count", 3300, cThickRestartedGolubKahan.rows)
+        assertEquals("C thick-restarted latent-column count", N, cThickRestartedGolubKahan.columns)
+        assertTrue("C compatible left-start and row-space invariant",
+            cThickRestartedGolubKahan.initialCompatibleLeftVectorNorm > 0.0 &&
+                cThickRestartedGolubKahan.rowSpacePreservedByConstruction)
+        assertTrue("C thick-restarted bases must remain orthogonal",
+            cThickRestartedGolubKahan.maximumBasisOrthogonalityLeakage < 1e-8)
+        assertTrue("C thick-restarted history must contain multiple projections",
+            cThickRestartedGolubKahan.iterations.size >= 2)
+        assertEquals("C thick-restarted diagnostic reports eight weakest pairs", 8,
+            cThickRestartedGolubKahan.iterations.last().smallestRitzPairs.size)
+        assertTrue("C thick-restarted values and two-sided residuals must be finite",
+            cThickRestartedGolubKahan.iterations.all { step ->
+                step.smallestRitzPairs.all { pair ->
+                    pair.singularValueRitz.isFinite() && pair.singularValueRitz > 0.0 &&
+                        pair.leftResidualNorm.isFinite() && pair.rightResidualNorm.isFinite() &&
+                        pair.relativeTwoSidedResidual.isFinite()
+                } && (step.maximumRelativeChangeFromPreviousRestart == null ||
+                    step.maximumRelativeChangeFromPreviousRestart.isFinite())
+            })
         assertEquals("C Golub-Kahan measurement-row count", 3300, cGolubKahan.rows)
         assertEquals("C Golub-Kahan latent-column count", N, cGolubKahan.columns)
         assertEquals("C Golub-Kahan iteration count", 256, cGolubKahan.steps)
@@ -3028,7 +3234,7 @@ private fun jcombined54(d: Combined54Check): String {
                 "\"adjointRelativeErrors\":${jarr(parity.getValue(m.mode))},\"lambdaMaxEstimate\":${jnum(r.lambdaMax)},"+
                 "\"weakSubspace\":${jweak(w,r.lambdaMax)},\"rankToleranceSweep\":${jrank(r.lines)},\"cg\":${jcg(c)}}"
         }
-        val json="{\"schema\":\"sr-abc-3072-v3\",\"configuration\":{"+
+        val json="{\"schema\":\"sr-abc-3072-v4\",\"configuration\":{"+
             "\"latentWidth\":$HR_W,\"latentHeight\":$HR_H,\"latentVariables\":$N,"+
             "\"observationWidth\":$LR_W,\"observationHeight\":$LR_H,\"scale\":$SCALE,\"frames\":$FRAMES,"+
             "\"identityPsf\":[1.0],\"normalOperatorEigenvaluesAreSquaredSingularValues\":true,\"observationSource\":\"A_ZERO_EXTENSION_SHARED_RAW_BURST\","+
@@ -3041,8 +3247,8 @@ private fun jcombined54(d: Combined54Check): String {
             "\"rankToleranceFactors\":${jarr(RANK_FACTORS.asIterable())},\"truthSeed\":$SEED,\"initialEstimateSeed\":${SEED+1},"+
             "\"motionFieldPhases\":[0.0,0.67,1.34,2.0100000000000002,2.68],\"motionFields\":${jmotion(fields)},"+
             "\"cg\":{\"maxIterations\":$CG_LIMIT,\"relativeGradientTolerance\":$CG_REL,\"absoluteGradientTolerance\":$CG_ABS}},"+
-            "\"systems\":$systemJson,\"cDeflatedNullspace\":${jdeflated(cDeflated)},\"cGolubKahan\":${jgolubKahan(cGolubKahan)},\"principalAnglesStatus\":${jstr(anglesStatus)},\"principalAngles\":${jangles(angles)},\"principalAnglesWithheldComparisons\":${withheldAngleComparisons.joinToString(prefix="[",postfix="]"){jstr(it)}},"+
-            "\"rankWarning\":\"SLQ counts remain separate broad-spectrum stochastic estimates, not tolerance-based effective ranks. C exact algebraic rank for the assembled binary64-coefficient stencil matrix is certified by a full-rank matched minor over two odd prime fields together with the structural upper bound; this does not imply a well-conditioned inverse. The 256-step fully reorthogonalized Golub-Kahan diagnostic operates directly on A_C, but its weakest projected Ritz pairs must pass two-sided residual checks before they can inform the smallest nonzero singular values. The predeclared K=8 spectral boundary remains unresolved and C principal-angle comparisons are withheld. A/B principal angles remain provisional diagnostics based on residual-separated K-subspaces, not exact subspace certificates. K was fixed before spectral analysis.\"}"
+            "\"systems\":$systemJson,\"cDeflatedNullspace\":${jdeflated(cDeflated)},\"cGolubKahan\":${jgolubKahan(cGolubKahan)},\"cThickRestartedGolubKahan\":${jthickRestartedGolubKahan(cThickRestartedGolubKahan)},\"principalAnglesStatus\":${jstr(anglesStatus)},\"principalAngles\":${jangles(angles)},\"principalAnglesWithheldComparisons\":${withheldAngleComparisons.joinToString(prefix="[",postfix="]"){jstr(it)}},"+
+            "\"rankWarning\":\"SLQ counts remain separate broad-spectrum stochastic estimates, not tolerance-based effective ranks. C exact algebraic rank for the assembled binary64-coefficient stencil matrix is certified by a full-rank matched minor over two odd prime fields together with the structural upper bound; this does not imply a well-conditioned inverse. The 256-step fully reorthogonalized Golub-Kahan diagnostic operates directly on A_C, but its weakest projected Ritz pairs must pass two-sided residual checks before they can inform the smallest nonzero singular values. A separate compatible-left-start thick-restarted residual-expansion diagnostic preserves row-space membership by construction and requires both two-sided residual and cross-restart stability gates; it does not infer a smallest-nonzero singular value unless both gates pass. The predeclared K=8 spectral boundary remains unresolved and C principal-angle comparisons are withheld. A/B principal angles remain provisional diagnostics based on residual-separated K-subspaces, not exact subspace certificates. K was fixed before spectral analysis.\"}"
         val workspace=System.getenv("GITHUB_WORKSPACE")
         val report=if(!workspace.isNullOrBlank()) File(workspace,"app/build/reports/sr-abc-3072.json")
             else File("build/reports/sr-abc-3072.json")
