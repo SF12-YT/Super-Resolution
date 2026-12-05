@@ -31,6 +31,7 @@ class LargeScaleBoundarySpectrumDiagnosticTest {
         const val EIGEN_RELATIVE_RESIDUAL_TOLERANCE = 2e-3
         const val EIGEN_OPERATOR_SCALE_RESIDUAL_TOLERANCE = 1e-8
         const val EIGEN_NEAR_ZERO_RELATIVE_OPERATOR_THRESHOLD = 1e-8
+        const val EIGEN_NEAR_ZERO_ABSOLUTE_RESIDUAL_TOLERANCE = 1e-9
         const val SLQ_PROBES = 8
         const val SLQ_COARSE = 48
         const val SLQ_FINE = 72
@@ -742,6 +743,9 @@ class LargeScaleBoundarySpectrumDiagnosticTest {
                 if (!residual.isFinite() ||
                     operatorScaledResidual > EIGEN_OPERATOR_SCALE_RESIDUAL_TOLERANCE
                 ) return false
+                if (nearZero && residual > EIGEN_NEAR_ZERO_ABSOLUTE_RESIDUAL_TOLERANCE) {
+                    return false
+                }
                 if (!nearZero && residual / max(1e-30, value) > EIGEN_RELATIVE_RESIDUAL_TOLERANCE) {
                     return false
                 }
@@ -818,8 +822,11 @@ class LargeScaleBoundarySpectrumDiagnosticTest {
         val nearZeroRitzPairCount = (0..K).count { abs(values[it]) <= nearZeroLimit }
         val ritzResidualCriteriaMet = (0..K).all { index ->
             operatorScaledResiduals[index] <= EIGEN_OPERATOR_SCALE_RESIDUAL_TOLERANCE &&
-                (abs(values[index]) <= nearZeroLimit ||
-                    relativeResiduals[index] <= EIGEN_RELATIVE_RESIDUAL_TOLERANCE)
+                if (abs(values[index]) <= nearZeroLimit) {
+                    residuals[index] <= EIGEN_NEAR_ZERO_ABSOLUTE_RESIDUAL_TOLERANCE
+                } else {
+                    relativeResiduals[index] <= EIGEN_RELATIVE_RESIDUAL_TOLERANCE
+                }
         }
         val nonzeroEigenvalueRelativeResidualsMet = (0..K).all { index ->
             abs(values[index]) <= nearZeroLimit ||
@@ -1110,7 +1117,7 @@ class LargeScaleBoundarySpectrumDiagnosticTest {
             "\"weakSubspaceK\":$K,\"lowestEigenSolver\":{\"algorithm\":\"BLOCK_LOBPCG_WITH_TILE_BLOCK_JACOBI\",\"blockSize\":$EIGEN_BLOCK_SIZE,"+
             "\"maximumIterations\":$EIGEN_MAX_ITERATIONS,\"tileSize\":$PRECONDITIONER_TILE_SIZE,\"preconditionerShiftFactor\":$PRECONDITIONER_SHIFT_FACTOR,"+
             "\"relativeEigenvalueResidualTolerance\":$EIGEN_RELATIVE_RESIDUAL_TOLERANCE,\"operatorScaleResidualTolerance\":$EIGEN_OPERATOR_SCALE_RESIDUAL_TOLERANCE,"+
-            "\"nearZeroRelativeOperatorThreshold\":$EIGEN_NEAR_ZERO_RELATIVE_OPERATOR_THRESHOLD},"+
+            "\"nearZeroRelativeOperatorThreshold\":$EIGEN_NEAR_ZERO_RELATIVE_OPERATOR_THRESHOLD,\"nearZeroAbsoluteResidualTolerance\":$EIGEN_NEAR_ZERO_ABSOLUTE_RESIDUAL_TOLERANCE},"+
             "\"slq\":{\"probes\":$SLQ_PROBES,\"coarseSteps\":$SLQ_COARSE,\"fineSteps\":$SLQ_FINE},"+
             "\"rankToleranceFactors\":${jarr(RANK_FACTORS.asIterable())},\"truthSeed\":$SEED,\"initialEstimateSeed\":${SEED+1},"+
             "\"motionFieldPhases\":[0.0,0.67,1.34,2.0100000000000002,2.68],\"motionFields\":${jmotion(fields)},"+
