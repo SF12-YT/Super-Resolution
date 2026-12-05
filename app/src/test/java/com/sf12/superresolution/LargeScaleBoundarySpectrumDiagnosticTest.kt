@@ -29,7 +29,8 @@ class LargeScaleBoundarySpectrumDiagnosticTest {
         const val PRECONDITIONER_TILE_SIZE = 8
         const val PRECONDITIONER_SHIFT_FACTOR = 1e-7
         const val EIGEN_RELATIVE_RESIDUAL_TOLERANCE = 2e-3
-        const val EIGEN_ABSOLUTE_RESIDUAL_TOLERANCE = 1e-9
+        const val EIGEN_OPERATOR_SCALE_RESIDUAL_TOLERANCE = 1e-8
+        const val EIGEN_NEAR_ZERO_RELATIVE_OPERATOR_THRESHOLD = 1e-8
         const val SLQ_PROBES = 8
         const val SLQ_COARSE = 48
         const val SLQ_FINE = 72
@@ -393,7 +394,13 @@ class LargeScaleBoundarySpectrumDiagnosticTest {
         val upperGap: Double,
         val iterations: Int,
         val termination: String,
-        val converged: Boolean,
+        val ritzResidualCriteriaMetKPlusOne: Boolean,
+        val nonzeroEigenvalueRelativeResidualsMetKPlusOne: Boolean,
+        val nearZeroRitzPairCount: Int,
+        val targetSubspaceResidualFrobenius: Double,
+        val targetSubspaceGapLowerBound: Double,
+        val targetSubspaceResidualToGapRatio: Double,
+        val targetSubspaceSeparated: Boolean,
         val preconditionerShift: Double,
         val blockSize: Int,
         val tileSize: Int,
@@ -729,18 +736,22 @@ class LargeScaleBoundarySpectrumDiagnosticTest {
         fun targetPairsConverged(block: RitzBlock): Boolean {
             for (index in 0..K) {
                 val residual = eigenResidual(block.basis[index], block.values[index])
-                val target = max(
-                    EIGEN_ABSOLUTE_RESIDUAL_TOLERANCE,
-                    EIGEN_RELATIVE_RESIDUAL_TOLERANCE * abs(block.values[index])
-                )
-                if (!residual.isFinite() || residual > target) return false
+                val value = abs(block.values[index])
+                val operatorScaledResidual = residual / max(1e-30, lambdaMaxEstimate)
+                val nearZero = value <= lambdaMaxEstimate * EIGEN_NEAR_ZERO_RELATIVE_OPERATOR_THRESHOLD
+                if (!residual.isFinite() ||
+                    operatorScaledResidual > EIGEN_OPERATOR_SCALE_RESIDUAL_TOLERANCE
+                ) return false
+                if (!nearZero && residual / max(1e-30, value) > EIGEN_RELATIVE_RESIDUAL_TOLERANCE) {
+                    return false
+                }
             }
             return true
         }
 
         for (iteration in 1..EIGEN_MAX_ITERATIONS) {
             if (targetPairsConverged(current)) {
-                termination = "CONVERGED_K_PLUS_ONE"
+                termination = "OPERATOR_SCALE_RESIDUAL_TARGET_MET_K_PLUS_ONE"
                 iterations = iteration - 1
                 break
             }
@@ -803,12 +814,25 @@ class LargeScaleBoundarySpectrumDiagnosticTest {
             residuals[it] / max(1e-30, lambdaMaxEstimate)
         }
         val vectors = Array(K) { current.basis[it].vector }
-        val converged = (0..K).all { index ->
-            residuals[index] <= max(
-                EIGEN_ABSOLUTE_RESIDUAL_TOLERANCE,
-                EIGEN_RELATIVE_RESIDUAL_TOLERANCE * abs(values[index])
-            )
+        val nearZeroLimit = lambdaMaxEstimate * EIGEN_NEAR_ZERO_RELATIVE_OPERATOR_THRESHOLD
+        val nearZeroRitzPairCount = (0..K).count { abs(values[it]) <= nearZeroLimit }
+        val ritzResidualCriteriaMet = (0..K).all { index ->
+            operatorScaledResiduals[index] <= EIGEN_OPERATOR_SCALE_RESIDUAL_TOLERANCE &&
+                (abs(values[index]) <= nearZeroLimit ||
+                    relativeResiduals[index] <= EIGEN_RELATIVE_RESIDUAL_TOLERANCE)
         }
+        val nonzeroEigenvalueRelativeResidualsMet = (0..K).all { index ->
+            abs(values[index]) <= nearZeroLimit ||
+                relativeResiduals[index] <= EIGEN_RELATIVE_RESIDUAL_TOLERANCE
+        }
+        val targetSubspaceResidualFrobenius = sqrt((0 until K).sumOf { residuals[it] * residuals[it] })
+        val targetSubspaceGapLowerBound =
+            values[K] - residuals[K] - values[K - 1] - residuals[K - 1]
+        val targetSubspaceResidualToGapRatio =
+            if (targetSubspaceGapLowerBound > 0.0) targetSubspaceResidualFrobenius / targetSubspaceGapLowerBound
+            else Double.POSITIVE_INFINITY
+        val targetSubspaceSeparated = targetSubspaceGapLowerBound > 0.0 &&
+            targetSubspaceResidualFrobenius < targetSubspaceGapLowerBound
         return Weak(
             values = values,
             residuals = residuals,
@@ -819,7 +843,13 @@ class LargeScaleBoundarySpectrumDiagnosticTest {
             upperGap = values[K] - values[K - 1],
             iterations = iterations,
             termination = termination,
-            converged = converged,
+            ritzResidualCriteriaMetKPlusOne = ritzResidualCriteriaMet,
+            nonzeroEigenvalueRelativeResidualsMetKPlusOne = nonzeroEigenvalueRelativeResidualsMet,
+            nearZeroRitzPairCount = nearZeroRitzPairCount,
+            targetSubspaceResidualFrobenius = targetSubspaceResidualFrobenius,
+            targetSubspaceGapLowerBound = targetSubspaceGapLowerBound,
+            targetSubspaceResidualToGapRatio = targetSubspaceResidualToGapRatio,
+            targetSubspaceSeparated = targetSubspaceSeparated,
             preconditionerShift = preconditioner.shift,
             blockSize = EIGEN_BLOCK_SIZE,
             tileSize = PRECONDITIONER_TILE_SIZE,
@@ -1035,7 +1065,8 @@ class LargeScaleBoundarySpectrumDiagnosticTest {
             "\"interiorMask\":\"x=1..30,y=1..22; symmetric forward/residual/adjoint mask\","+
             "\"weakSubspaceK\":$K,\"lowestEigenSolver\":{\"algorithm\":\"BLOCK_LOBPCG_WITH_TILE_BLOCK_JACOBI\",\"blockSize\":$EIGEN_BLOCK_SIZE,"+
             "\"maximumIterations\":$EIGEN_MAX_ITERATIONS,\"tileSize\":$PRECONDITIONER_TILE_SIZE,\"preconditionerShiftFactor\":$PRECONDITIONER_SHIFT_FACTOR,"+
-            "\"relativeResidualTolerance\":$EIGEN_RELATIVE_RESIDUAL_TOLERANCE,\"absoluteResidualTolerance\":$EIGEN_ABSOLUTE_RESIDUAL_TOLERANCE},"+
+            "\"relativeEigenvalueResidualTolerance\":$EIGEN_RELATIVE_RESIDUAL_TOLERANCE,\"operatorScaleResidualTolerance\":$EIGEN_OPERATOR_SCALE_RESIDUAL_TOLERANCE,"+
+            "\"nearZeroRelativeOperatorThreshold\":$EIGEN_NEAR_ZERO_RELATIVE_OPERATOR_THRESHOLD},"+
             "\"slq\":{\"probes\":$SLQ_PROBES,\"coarseSteps\":$SLQ_COARSE,\"fineSteps\":$SLQ_FINE},"+
             "\"rankToleranceFactors\":${jarr(RANK_FACTORS.asIterable())},\"truthSeed\":$SEED,\"initialEstimateSeed\":${SEED+1},"+
             "\"motionFieldPhases\":[0.0,0.67,1.34,2.0100000000000002,2.68],\"motionFields\":${jmotion(fields)},"+
