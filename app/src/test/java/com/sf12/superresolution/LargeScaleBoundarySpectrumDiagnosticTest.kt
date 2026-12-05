@@ -1032,6 +1032,9 @@ class LargeScaleBoundarySpectrumDiagnosticTest {
             assertTrue("${m.mode} finite low eigenvalues",weak.values.all{it.isFinite()})
             assertTrue("${m.mode} finite Ritz residuals",weak.residuals.all{it.isFinite()})
             assertTrue("${m.mode} finite relative Ritz residuals",weak.relativeResiduals.all{it.isFinite()})
+            assertTrue("${m.mode} finite operator-scale residuals",weak.operatorScaledResiduals.all{it.isFinite()})
+            assertTrue("${m.mode} operator-scaled Ritz residual criterion",weak.ritzResidualCriteriaMetKPlusOne)
+            assertTrue("${m.mode} residual/gap ratio is not NaN",!weak.targetSubspaceResidualToGapRatio.isNaN())
             assertTrue("${m.mode} finite eigengaps",weak.lowerGap.isFinite()&&weak.upperGap.isFinite())
             ranks[m.mode]=rank
             weaks[m.mode]=weak
@@ -1056,12 +1059,43 @@ class LargeScaleBoundarySpectrumDiagnosticTest {
             cg[m.mode]=first
         }
 
-        val subspacesConverged = Mode.values().all { weaks.getValue(it).converged }
-        val angles = if (subspacesConverged) listOf(
-            principalAngles(weaks.getValue(Mode.A_ZERO).vectors,weaks.getValue(Mode.B_CLAMPED).vectors,"A","B"),
-            principalAngles(weaks.getValue(Mode.A_ZERO).vectors,weaks.getValue(Mode.C_INTERIOR).vectors,"A","C"),
-            principalAngles(weaks.getValue(Mode.B_CLAMPED).vectors,weaks.getValue(Mode.C_INTERIOR).vectors,"B","C")
-        ) else emptyList()
+        val aSubspaceSeparated = weaks.getValue(Mode.A_ZERO).targetSubspaceSeparated
+        val bSubspaceSeparated = weaks.getValue(Mode.B_CLAMPED).targetSubspaceSeparated
+        val cSubspaceSeparated = weaks.getValue(Mode.C_INTERIOR).targetSubspaceSeparated
+        assertTrue("A K-subspace Ritz intervals must be separated for comparison",aSubspaceSeparated)
+        assertTrue("B K-subspace Ritz intervals must be separated for comparison",bSubspaceSeparated)
+        assertTrue("C K=8 boundary must remain unresolved for this fixture",!cSubspaceSeparated)
+        val angleComparisons = mutableListOf<Angles>()
+        if (aSubspaceSeparated && bSubspaceSeparated) {
+            angleComparisons += principalAngles(
+                weaks.getValue(Mode.A_ZERO).vectors,
+                weaks.getValue(Mode.B_CLAMPED).vectors,
+                "A","B"
+            )
+        }
+        if (aSubspaceSeparated && cSubspaceSeparated) {
+            angleComparisons += principalAngles(
+                weaks.getValue(Mode.A_ZERO).vectors,
+                weaks.getValue(Mode.C_INTERIOR).vectors,
+                "A","C"
+            )
+        }
+        if (bSubspaceSeparated && cSubspaceSeparated) {
+            angleComparisons += principalAngles(
+                weaks.getValue(Mode.B_CLAMPED).vectors,
+                weaks.getValue(Mode.C_INTERIOR).vectors,
+                "B","C"
+            )
+        }
+        val angles = angleComparisons.toList()
+        val anglesStatus = when (angles.size) {
+            3 -> "PROVISIONAL_ALL_THREE_RESIDUAL_SEPARATED_K_SUBSPACES"
+            1 -> "PROVISIONAL_A_B_ONLY_C_WITHHELD_UNRESOLVED_K_CLUSTER"
+            else -> "WITHHELD_INSUFFICIENT_K_SUBSPACE_SEPARATION"
+        }
+        val withheldAngleComparisons = listOf("A-C","B-C").filter { pair ->
+            angles.none { (it.left + "-" + it.right) == pair }
+        }
         val systemJson=models.joinToString(prefix="[",postfix="]"){m->
             val w=weaks.getValue(m.mode); val r=ranks.getValue(m.mode); val c=cg.getValue(m.mode)
             "{\"configuration\":${jstr(m.mode.name)},\"measurements\":${m.measurements},"+
@@ -1081,8 +1115,8 @@ class LargeScaleBoundarySpectrumDiagnosticTest {
             "\"rankToleranceFactors\":${jarr(RANK_FACTORS.asIterable())},\"truthSeed\":$SEED,\"initialEstimateSeed\":${SEED+1},"+
             "\"motionFieldPhases\":[0.0,0.67,1.34,2.0100000000000002,2.68],\"motionFields\":${jmotion(fields)},"+
             "\"cg\":{\"maxIterations\":$CG_LIMIT,\"relativeGradientTolerance\":$CG_REL,\"absoluteGradientTolerance\":$CG_ABS}},"+
-            "\"systems\":$systemJson,\"principalAnglesStatus\":${jstr(if(subspacesConverged)"COMPUTED_FROM_CONVERGED_BLOCK_RITZ_SUBSPACES" else "WITHHELD_UNCONVERGED_BLOCK_RITZ_SUBSPACES")},\"principalAngles\":${jangles(angles)},"+
-            "\"rankWarning\":\"SLQ counts remain a separate broad-spectrum stochastic estimate, not a certified numerical rank. Low-mode residual intervals classify only the reported Ritz pairs; they do not certify the full spectrum. Principal angles are withheld unless all three block eigensolvers meet the predeclared residual test. K was fixed before spectral analysis.\"}"
+            "\"systems\":$systemJson,\"principalAnglesStatus\":${jstr(anglesStatus)},\"principalAngles\":${jangles(angles)},\"principalAnglesWithheldComparisons\":${withheldAngleComparisons.joinToString(prefix="[",postfix="]"){jstr(it)}},"+
+            "\"rankWarning\":\"SLQ counts remain separate broad-spectrum stochastic estimates, not certified numerical ranks. C has near-zero Ritz pairs but the residual intervals do not separate the predeclared K=8 subspace from the next Ritz pair; C principal-angle comparisons are withheld. A/B principal angles are provisional diagnostics based on residual-separated K-subspaces, not exact rank or subspace certificates. K was fixed before spectral analysis.\"}"
         val workspace=System.getenv("GITHUB_WORKSPACE")
         val report=if(!workspace.isNullOrBlank()) File(workspace,"app/build/reports/sr-abc-3072.json")
             else File("build/reports/sr-abc-3072.json")
