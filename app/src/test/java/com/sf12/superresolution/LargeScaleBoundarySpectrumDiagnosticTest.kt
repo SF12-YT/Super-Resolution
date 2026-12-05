@@ -828,8 +828,6 @@ class LargeScaleBoundarySpectrumDiagnosticTest {
     }
 
     private data class Node(val value: Double,val weight: Double,val residual: Double)
-
-    private data class Node(val value: Double,val weight: Double,val residual: Double)
     private fun nodes(run: Lanczos, normSquared: Double): List<Node> {
         val eig=tridiagonalEigen(run.diagonal,run.off)
         val last=run.diagonal.size-1
