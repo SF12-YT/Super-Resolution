@@ -373,6 +373,161 @@ class LargeScaleBoundarySpectrumDiagnosticTest {
         val weights: DoubleArray
     )
 
+private data class StructuralRankCheck(
+        val rows: Int, val columns: Int, val nonzeroEntries: Int, val zeroColumns: Int,
+        val structuralRank: Int, val structuralNullityLowerBound: Int,
+        val minimumVertexCoverRows: Int, val minimumVertexCoverColumns: Int,
+        val minimumVertexCoverSize: Int, val vertexCoverCoversEveryEdge: Boolean,
+        val sparseNormalParityMaximumRelativeError: Double
+    )
+
+    /** Deterministic maximum matching plus a Konig minimum-vertex-cover certificate. */
+    private fun structuralRankCheck(
+        rowsByFrame: List<List<MeasurementRow>>,
+        columnCount: Int,
+        model: SystemModel
+    ): StructuralRankCheck {
+        val rows = rowsByFrame.flatten()
+        val rowCount = rows.size
+        val adjacency = Array(rowCount) { rows[it].indices.copyOf() }
+        val columnDegree = IntArray(columnCount)
+        var nonzeroEntries = 0
+        for (row in adjacency) {
+            nonzeroEntries += row.size
+            for (column in row) {
+                require(column in 0 until columnCount)
+                columnDegree[column]++
+            }
+        }
+        val pairLeft = IntArray(rowCount) { -1 }
+        val pairRight = IntArray(columnCount) { -1 }
+        val distance = IntArray(rowCount)
+        val infinity = Int.MAX_VALUE
+        var shortestDepth = infinity
+
+        fun buildLayers(): Boolean {
+            val queue = java.util.ArrayDeque<Int>()
+            for (left in 0 until rowCount) {
+                if (pairLeft[left] == -1) {
+                    distance[left] = 0
+                    queue.addLast(left)
+                } else distance[left] = infinity
+            }
+            shortestDepth = infinity
+            while (queue.isNotEmpty()) {
+                val left = queue.removeFirst()
+                if (distance[left] >= shortestDepth) continue
+                for (right in adjacency[left]) {
+                    val matchedLeft = pairRight[right]
+                    if (matchedLeft == -1) shortestDepth = distance[left] + 1
+                    else if (distance[matchedLeft] == infinity) {
+                        distance[matchedLeft] = distance[left] + 1
+                        queue.addLast(matchedLeft)
+                    }
+                }
+            }
+            return shortestDepth != infinity
+        }
+
+        fun augment(left: Int): Boolean {
+            for (right in adjacency[left]) {
+                val matchedLeft = pairRight[right]
+                if (matchedLeft == -1) {
+                    if (distance[left] + 1 == shortestDepth) {
+                        pairLeft[left] = right
+                        pairRight[right] = left
+                        return true
+                    }
+                } else if (
+                    distance[matchedLeft] == distance[left] + 1 && augment(matchedLeft)
+                ) {
+                    pairLeft[left] = right
+                    pairRight[right] = left
+                    return true
+                }
+            }
+            distance[left] = infinity
+            return false
+        }
+
+        var matchingSize = 0
+        while (buildLayers()) {
+            for (left in 0 until rowCount) {
+                if (pairLeft[left] == -1 && augment(left)) matchingSize++
+            }
+        }
+
+        // Alternating reachability from unmatched left vertices gives
+        // minimum cover (Left minus Z_Left) union Z_Right.
+        val reachableLeft = BooleanArray(rowCount)
+        val reachableRight = BooleanArray(columnCount)
+        val queue = java.util.ArrayDeque<Int>()
+        for (left in 0 until rowCount) if (pairLeft[left] == -1) {
+            reachableLeft[left] = true
+            queue.addLast(left)
+        }
+        while (queue.isNotEmpty()) {
+            val left = queue.removeFirst()
+            for (right in adjacency[left]) {
+                if (pairLeft[left] == right || reachableRight[right]) continue
+                reachableRight[right] = true
+                val matchedLeft = pairRight[right]
+                if (matchedLeft != -1 && !reachableLeft[matchedLeft]) {
+                    reachableLeft[matchedLeft] = true
+                    queue.addLast(matchedLeft)
+                }
+            }
+        }
+        val coverLeft = BooleanArray(rowCount) { !reachableLeft[it] }
+        val coverRight = reachableRight
+        val coverRows = coverLeft.count { it }
+        val coverColumns = coverRight.count { it }
+        val coverSize = coverRows + coverColumns
+        var coversEveryEdge = true
+        for (left in adjacency.indices) {
+            if (coverLeft[left]) continue
+            for (right in adjacency[left]) if (!coverRight[right]) {
+                coversEveryEdge = false
+                break
+            }
+            if (!coversEveryEdge) break
+        }
+        check(coverSize == matchingSize && coversEveryEdge) {
+            "Matching/vertex-cover certificate failed: matching=$matchingSize cover=$coverSize"
+        }
+
+        // Compare sparse A^T A assembled from measurement stencils with the
+        // independent frame-forward/adjoint matrix-free implementation.
+        var maximumNormalParityError = 0.0
+        val random = Random(SEED + 12001)
+        repeat(3) {
+            val probe = DoubleArray(columnCount) { random.nextDouble(-1.0, 1.0) }
+            val sparseNormal = DoubleArray(columnCount)
+            for (frameRows in rowsByFrame) for (row in frameRows) {
+                var predicted = 0.0
+                for (index in row.indices.indices) {
+                    predicted += row.weights[index] * probe[row.indices[index]]
+                }
+                for (index in row.indices.indices) {
+                    sparseNormal[row.indices[index]] += row.weights[index] * predicted
+                }
+            }
+            val matrixFree = model.normal(probe)
+            val difference = DoubleArray(columnCount) { sparseNormal[it] - matrixFree[it] }
+            maximumNormalParityError = max(
+                maximumNormalParityError, norm(difference) / max(1.0, norm(matrixFree))
+            )
+        }
+        return StructuralRankCheck(
+            rows=rowCount, columns=columnCount, nonzeroEntries=nonzeroEntries,
+            zeroColumns=columnDegree.count { it == 0 }, structuralRank=matchingSize,
+            structuralNullityLowerBound=columnCount-matchingSize,
+            minimumVertexCoverRows=coverRows, minimumVertexCoverColumns=coverColumns,
+            minimumVertexCoverSize=coverSize, vertexCoverCoversEveryEdge=coversEveryEdge,
+            sparseNormalParityMaximumRelativeError=maximumNormalParityError
+        )
+    }
+
     private data class EigenBasisVector(
         val vector: DoubleArray,
         val normal: DoubleArray
@@ -974,6 +1129,7 @@ private data class Combined54Check(
         val observedCandidateCountUpperBound: Int,
         val globalNullityUpperBoundCertified: Boolean,
         val k8BoundaryInsideLockedNearZeroCluster: Boolean,
+        val structuralRankCheck: StructuralRankCheck,
         val maxLockedDiagonalError: Double,
         val maxLockedOffDiagonal: Double,
         val lockedGramMinimumEigenvalue: Double,
@@ -1128,6 +1284,11 @@ private data class Combined54Check(
         val k8BoundaryInsideCluster =
             lockedValues[K - 1] + lockedResiduals[K - 1] <= threshold &&
                 lockedValues[K] + lockedResiduals[K] <= threshold
+
+        val structuralRows = measurementRows(model.mode, fields)
+        assertEquals("C sparse pattern must retain all masked observations",
+            model.measurements, structuralRows.sumOf { it.size })
+        val structuralCheck = structuralRankCheck(structuralRows, N, model)
 
         val deflatedOperator: (DoubleArray) -> DoubleArray = { input ->
             val projectedInput = projectOut(input, locked)
@@ -1892,6 +2053,7 @@ private data class Combined54Check(
             observedCandidateCountUpperBound = candidateUpper,
             globalNullityUpperBoundCertified = false,
             k8BoundaryInsideLockedNearZeroCluster = k8BoundaryInsideCluster,
+            structuralRankCheck = structuralCheck,
             maxLockedDiagonalError = maxDiagonalError,
             maxLockedOffDiagonal = maxOffDiagonal,
             lockedGramMinimumEigenvalue = gramEigen.values.minOrNull() ?: Double.NaN,
@@ -2044,6 +2206,9 @@ private data class Combined54Check(
             "\"status\":${jstr(r.status)}}"
     }
 
+private fun jstructuralRank(s: StructuralRankCheck): String =
+    """{"rows":${s.rows},"columns":${s.columns},"nonzeroEntries":${s.nonzeroEntries},"zeroColumns":${s.zeroColumns},"structuralRankUpperBoundOnNumericRank":${s.structuralRank},"structuralNullityLowerBound":${s.structuralNullityLowerBound},"maximumMatchingCardinality":${s.structuralRank},"minimumVertexCoverRows":${s.minimumVertexCoverRows},"minimumVertexCoverColumns":${s.minimumVertexCoverColumns},"minimumVertexCoverSize":${s.minimumVertexCoverSize},"vertexCoverCoversEveryEdge":${s.vertexCoverCoversEveryEdge},"sparseAtAParityMaximumRelativeError":${jnum(s.sparseNormalParityMaximumRelativeError)},"interpretation":"Maximum matching and equal-size minimum vertex cover certify the structural rank of the exact nonzero pattern. Numeric rank cannot exceed structural rank, so this yields a nullity lower bound, not exact numeric rank or a nullspace basis."}"""
+
 private fun jcombined54(d: Combined54Check): String {
         val checks = d.nextComplementFullHChecks.joinToString(prefix = "[", postfix = "]") { c ->
             """{"eigenvalue":${jnum(c.eigenvalue)},"absoluteResidual":${jnum(c.residual)},"operatorScaledResidual":${jnum(c.operatorScaledResidual)},"independenceFraction":${jnum(c.independenceFraction)},"status":${jstr(c.status)}}"""
@@ -2082,7 +2247,7 @@ private fun jcombined54(d: Combined54Check): String {
         val fifthFullHChecks = d.fifthDeflatedLobpcgFullHChecks.joinToString(prefix = "[", postfix = "]") { c ->
             """{"eigenvalue":${jnum(c.eigenvalue)},"absoluteResidual":${jnum(c.residual)},"operatorScaledResidual":${jnum(c.operatorScaledResidual)},"independenceFraction":${jnum(c.independenceFraction)},"status":${jstr(c.status)}}"""
         }
-        return """{"lockedModeCount":${d.lockedModeCount},"lockedConfirmedLowerBound":${d.lockedConfirmedLowerBound},"additionalConfirmedNearZeroCandidates":${d.additionalConfirmedCount},"additionalBorderlineCandidates":${d.additionalBorderlineCount},"observedCandidateCountLowerBound":${d.candidateCountLowerBound},"observedCandidateCountUpperBound":${d.observedCandidateCountUpperBound},"globalNullityUpperBoundCertified":${d.globalNullityUpperBoundCertified},"k8BoundaryInsideLockedNearZeroCluster":${d.k8BoundaryInsideLockedNearZeroCluster},"maxLockedDiagonalError":${jnum(d.maxLockedDiagonalError)},"maxLockedOffDiagonal":${jnum(d.maxLockedOffDiagonal)},"lockedGramEigenvalueBounds":[${jnum(d.lockedGramMinimumEigenvalue)},${jnum(d.lockedGramMaximumEigenvalue)}],"lockedSubspaceResidualFrobenius":${jnum(d.lockedSubspaceResidualFrobenius)},"projectionIdempotenceRelativeError":${jnum(d.projectionIdempotenceRelativeError)},"projectedSymmetryRelativeError":${jnum(d.projectedSymmetryRelativeError)},"projectedPsdRayleigh":${jnum(d.projectedPsdRayleigh)},"maxDeflatedLanczosBasisLeakage":${jnum(d.maxDeflatedBasisLeakage)},"deflatedComplementLobpcg":${jweak(d.deflatedLobpcg,d.deflatedLobpcgLambdaMax)},"deflatedLobpcgMaximumLockedLeakage":${jnum(d.deflatedLobpcgMaximumLockedLeakage)},"deflatedComplementGramMaximumOffDiagonal":${jnum(d.deflatedComplementGramMaximumOffDiagonal)},"deflatedComplementGramMaximumDiagonalError":${jnum(d.deflatedComplementGramMaximumDiagonalError)},"deflatedLobpcgFullHChecks":$fullHChecks,"deflatedLobpcgConfirmedCount":${d.deflatedLobpcgConfirmedCount},"deflatedLobpcgBorderlineCount":${d.deflatedLobpcgBorderlineCount},"cumulativeLockedModeCount":${d.cumulativeLockedModeCount},"cumulativeLockedGramMaximumOffDiagonal":${jnum(d.cumulativeLockedGramMaximumOffDiagonal)},"cumulativeLockedGramMaximumDiagonalError":${jnum(d.cumulativeLockedGramMaximumDiagonalError)},"cumulativeLockedSubspaceResidualFrobenius":${jnum(d.cumulativeLockedSubspaceResidualFrobenius)},"secondDeflatedComplementLobpcg":${jweak(d.secondDeflatedLobpcg,d.secondDeflatedLobpcgLambdaMax)},"secondDeflatedLobpcgConfirmedCount":${d.secondDeflatedLobpcgConfirmedCount},"secondDeflatedLobpcgBorderlineCount":${d.secondDeflatedLobpcgBorderlineCount},"secondDeflatedLobpcgMaximumLockedLeakage":${jnum(d.secondDeflatedLobpcgMaximumLockedLeakage)},"secondComplementGramMaximumOffDiagonal":${jnum(d.secondComplementGramMaximumOffDiagonal)},"secondComplementGramMaximumDiagonalError":${jnum(d.secondComplementGramMaximumDiagonalError)},"secondDeflatedLobpcgFullHChecks":$secondFullHChecks,"secondDeflatedLanczos":{"probes":${d.secondDeflatedSlqProbes},"steps":${d.secondDeflatedSlqSteps},"maximumLockedBasisLeakage":${jnum(d.secondDeflatedSlqMaximumLockedLeakage)}},"secondDeflatedSlqCrossCheck":$secondSlqThresholds,"thirdCumulativeLockedModeCount":${d.thirdCumulativeLockedModeCount},"thirdCumulativeLockedGramMaximumOffDiagonal":${jnum(d.thirdCumulativeLockedGramMaximumOffDiagonal)},"thirdCumulativeLockedGramMaximumDiagonalError":${jnum(d.thirdCumulativeLockedGramMaximumDiagonalError)},"thirdCumulativeLockedSubspaceResidualFrobenius":${jnum(d.thirdCumulativeLockedSubspaceResidualFrobenius)},"thirdDeflatedComplementLobpcg":${jweak(d.thirdDeflatedLobpcg,d.thirdDeflatedLobpcgLambdaMax)},"thirdDeflatedLobpcgConfirmedCount":${d.thirdDeflatedLobpcgConfirmedCount},"thirdDeflatedLobpcgBorderlineCount":${d.thirdDeflatedLobpcgBorderlineCount},"thirdDeflatedLobpcgMaximumLockedLeakage":${jnum(d.thirdDeflatedLobpcgMaximumLockedLeakage)},"thirdComplementGramMaximumOffDiagonal":${jnum(d.thirdComplementGramMaximumOffDiagonal)},"thirdComplementGramMaximumDiagonalError":${jnum(d.thirdComplementGramMaximumDiagonalError)},"thirdDeflatedLobpcgFullHChecks":$thirdFullHChecks,"fourthCumulativeLockedModeCount":${d.fourthCumulativeLockedModeCount},"fourthCumulativeLockedGramMaximumOffDiagonal":${jnum(d.fourthCumulativeLockedGramMaximumOffDiagonal)},"fourthCumulativeLockedGramMaximumDiagonalError":${jnum(d.fourthCumulativeLockedGramMaximumDiagonalError)},"fourthCumulativeLockedSubspaceResidualFrobenius":${jnum(d.fourthCumulativeLockedSubspaceResidualFrobenius)},"fourthDeflatedComplementLobpcg":${jweak(d.fourthDeflatedLobpcg,d.fourthDeflatedLobpcgLambdaMax)},"fourthDeflatedLobpcgConfirmedCount":${d.fourthDeflatedLobpcgConfirmedCount},"fourthDeflatedLobpcgBorderlineCount":${d.fourthDeflatedLobpcgBorderlineCount},"fourthDeflatedLobpcgMaximumLockedLeakage":${jnum(d.fourthDeflatedLobpcgMaximumLockedLeakage)},"fourthComplementGramMaximumOffDiagonal":${jnum(d.fourthComplementGramMaximumOffDiagonal)},"fourthComplementGramMaximumDiagonalError":${jnum(d.fourthComplementGramMaximumDiagonalError)},"fourthDeflatedLobpcgFullHChecks":$fourthFullHChecks,"fifthCumulativeLockedModeCount":${d.fifthCumulativeLockedModeCount},"fifthCumulativeLockedGramMaximumOffDiagonal":${jnum(d.fifthCumulativeLockedGramMaximumOffDiagonal)},"fifthCumulativeLockedGramMaximumDiagonalError":${jnum(d.fifthCumulativeLockedGramMaximumDiagonalError)},"fifthCumulativeLockedSubspaceResidualFrobenius":${jnum(d.fifthCumulativeLockedSubspaceResidualFrobenius)},"fifthDeflatedComplementLobpcg":${jweak(d.fifthDeflatedLobpcg,d.fifthDeflatedLobpcgLambdaMax)},"fifthDeflatedLobpcgConfirmedCount":${d.fifthDeflatedLobpcgConfirmedCount},"fifthDeflatedLobpcgBorderlineCount":${d.fifthDeflatedLobpcgBorderlineCount},"fifthDeflatedLobpcgMaximumLockedLeakage":${jnum(d.fifthDeflatedLobpcgMaximumLockedLeakage)},"fifthComplementGramMaximumOffDiagonal":${jnum(d.fifthComplementGramMaximumOffDiagonal)},"fifthComplementGramMaximumDiagonalError":${jnum(d.fifthComplementGramMaximumDiagonalError)},"fifthDeflatedLobpcgFullHChecks":$fifthFullHChecks,"fourthDeflatedLanczos":{"probes":${d.fourthDeflatedSlqProbes},"steps":${d.fourthDeflatedSlqSteps},"maximumLockedBasisLeakage":${jnum(d.fourthDeflatedSlqMaximumLockedLeakage)}},"fourthDeflatedSlqCrossCheck":$fourthSlqThresholds,"thirdDeflatedLanczos":{"probes":${d.thirdDeflatedSlqProbes},"steps":${d.thirdDeflatedSlqSteps},"maximumLockedBasisLeakage":${jnum(d.thirdDeflatedSlqMaximumLockedLeakage)}},"thirdDeflatedSlqCrossCheck":$thirdSlqThresholds,"minimumAdditionalRitzValue":${jnum(d.minimumAdditionalRitzValue)},"minimumAdditionalRitzResidual":${jnum(d.minimumAdditionalRitzResidual)},"deflatedLanczos":{"probes":${d.deflatedLanczosProbes},"steps":${d.deflatedLanczosSteps}},"combined54Subspace":${jcombined54(d.combined54Check)},"additionalCandidates":$candidates,"deflatedSlqCrossCheck":$thresholds}"""
+        return """{"lockedModeCount":${d.lockedModeCount},"lockedConfirmedLowerBound":${d.lockedConfirmedLowerBound},"additionalConfirmedNearZeroCandidates":${d.additionalConfirmedCount},"additionalBorderlineCandidates":${d.additionalBorderlineCount},"observedCandidateCountLowerBound":${d.candidateCountLowerBound},"observedCandidateCountUpperBound":${d.observedCandidateCountUpperBound},"globalNullityUpperBoundCertified":${d.globalNullityUpperBoundCertified},"k8BoundaryInsideLockedNearZeroCluster":${d.k8BoundaryInsideLockedNearZeroCluster},"maxLockedDiagonalError":${jnum(d.maxLockedDiagonalError)},"maxLockedOffDiagonal":${jnum(d.maxLockedOffDiagonal)},"lockedGramEigenvalueBounds":[${jnum(d.lockedGramMinimumEigenvalue)},${jnum(d.lockedGramMaximumEigenvalue)}],"lockedSubspaceResidualFrobenius":${jnum(d.lockedSubspaceResidualFrobenius)},"projectionIdempotenceRelativeError":${jnum(d.projectionIdempotenceRelativeError)},"projectedSymmetryRelativeError":${jnum(d.projectedSymmetryRelativeError)},"projectedPsdRayleigh":${jnum(d.projectedPsdRayleigh)},"maxDeflatedLanczosBasisLeakage":${jnum(d.maxDeflatedBasisLeakage)},"deflatedComplementLobpcg":${jweak(d.deflatedLobpcg,d.deflatedLobpcgLambdaMax)},"deflatedLobpcgMaximumLockedLeakage":${jnum(d.deflatedLobpcgMaximumLockedLeakage)},"deflatedComplementGramMaximumOffDiagonal":${jnum(d.deflatedComplementGramMaximumOffDiagonal)},"deflatedComplementGramMaximumDiagonalError":${jnum(d.deflatedComplementGramMaximumDiagonalError)},"deflatedLobpcgFullHChecks":$fullHChecks,"deflatedLobpcgConfirmedCount":${d.deflatedLobpcgConfirmedCount},"deflatedLobpcgBorderlineCount":${d.deflatedLobpcgBorderlineCount},"cumulativeLockedModeCount":${d.cumulativeLockedModeCount},"cumulativeLockedGramMaximumOffDiagonal":${jnum(d.cumulativeLockedGramMaximumOffDiagonal)},"cumulativeLockedGramMaximumDiagonalError":${jnum(d.cumulativeLockedGramMaximumDiagonalError)},"cumulativeLockedSubspaceResidualFrobenius":${jnum(d.cumulativeLockedSubspaceResidualFrobenius)},"secondDeflatedComplementLobpcg":${jweak(d.secondDeflatedLobpcg,d.secondDeflatedLobpcgLambdaMax)},"secondDeflatedLobpcgConfirmedCount":${d.secondDeflatedLobpcgConfirmedCount},"secondDeflatedLobpcgBorderlineCount":${d.secondDeflatedLobpcgBorderlineCount},"secondDeflatedLobpcgMaximumLockedLeakage":${jnum(d.secondDeflatedLobpcgMaximumLockedLeakage)},"secondComplementGramMaximumOffDiagonal":${jnum(d.secondComplementGramMaximumOffDiagonal)},"secondComplementGramMaximumDiagonalError":${jnum(d.secondComplementGramMaximumDiagonalError)},"secondDeflatedLobpcgFullHChecks":$secondFullHChecks,"secondDeflatedLanczos":{"probes":${d.secondDeflatedSlqProbes},"steps":${d.secondDeflatedSlqSteps},"maximumLockedBasisLeakage":${jnum(d.secondDeflatedSlqMaximumLockedLeakage)}},"secondDeflatedSlqCrossCheck":$secondSlqThresholds,"thirdCumulativeLockedModeCount":${d.thirdCumulativeLockedModeCount},"thirdCumulativeLockedGramMaximumOffDiagonal":${jnum(d.thirdCumulativeLockedGramMaximumOffDiagonal)},"thirdCumulativeLockedGramMaximumDiagonalError":${jnum(d.thirdCumulativeLockedGramMaximumDiagonalError)},"thirdCumulativeLockedSubspaceResidualFrobenius":${jnum(d.thirdCumulativeLockedSubspaceResidualFrobenius)},"thirdDeflatedComplementLobpcg":${jweak(d.thirdDeflatedLobpcg,d.thirdDeflatedLobpcgLambdaMax)},"thirdDeflatedLobpcgConfirmedCount":${d.thirdDeflatedLobpcgConfirmedCount},"thirdDeflatedLobpcgBorderlineCount":${d.thirdDeflatedLobpcgBorderlineCount},"thirdDeflatedLobpcgMaximumLockedLeakage":${jnum(d.thirdDeflatedLobpcgMaximumLockedLeakage)},"thirdComplementGramMaximumOffDiagonal":${jnum(d.thirdComplementGramMaximumOffDiagonal)},"thirdComplementGramMaximumDiagonalError":${jnum(d.thirdComplementGramMaximumDiagonalError)},"thirdDeflatedLobpcgFullHChecks":$thirdFullHChecks,"fourthCumulativeLockedModeCount":${d.fourthCumulativeLockedModeCount},"fourthCumulativeLockedGramMaximumOffDiagonal":${jnum(d.fourthCumulativeLockedGramMaximumOffDiagonal)},"fourthCumulativeLockedGramMaximumDiagonalError":${jnum(d.fourthCumulativeLockedGramMaximumDiagonalError)},"fourthCumulativeLockedSubspaceResidualFrobenius":${jnum(d.fourthCumulativeLockedSubspaceResidualFrobenius)},"fourthDeflatedComplementLobpcg":${jweak(d.fourthDeflatedLobpcg,d.fourthDeflatedLobpcgLambdaMax)},"fourthDeflatedLobpcgConfirmedCount":${d.fourthDeflatedLobpcgConfirmedCount},"fourthDeflatedLobpcgBorderlineCount":${d.fourthDeflatedLobpcgBorderlineCount},"fourthDeflatedLobpcgMaximumLockedLeakage":${jnum(d.fourthDeflatedLobpcgMaximumLockedLeakage)},"fourthComplementGramMaximumOffDiagonal":${jnum(d.fourthComplementGramMaximumOffDiagonal)},"fourthComplementGramMaximumDiagonalError":${jnum(d.fourthComplementGramMaximumDiagonalError)},"fourthDeflatedLobpcgFullHChecks":$fourthFullHChecks,"fifthCumulativeLockedModeCount":${d.fifthCumulativeLockedModeCount},"fifthCumulativeLockedGramMaximumOffDiagonal":${jnum(d.fifthCumulativeLockedGramMaximumOffDiagonal)},"fifthCumulativeLockedGramMaximumDiagonalError":${jnum(d.fifthCumulativeLockedGramMaximumDiagonalError)},"fifthCumulativeLockedSubspaceResidualFrobenius":${jnum(d.fifthCumulativeLockedSubspaceResidualFrobenius)},"fifthDeflatedComplementLobpcg":${jweak(d.fifthDeflatedLobpcg,d.fifthDeflatedLobpcgLambdaMax)},"fifthDeflatedLobpcgConfirmedCount":${d.fifthDeflatedLobpcgConfirmedCount},"fifthDeflatedLobpcgBorderlineCount":${d.fifthDeflatedLobpcgBorderlineCount},"fifthDeflatedLobpcgMaximumLockedLeakage":${jnum(d.fifthDeflatedLobpcgMaximumLockedLeakage)},"fifthComplementGramMaximumOffDiagonal":${jnum(d.fifthComplementGramMaximumOffDiagonal)},"fifthComplementGramMaximumDiagonalError":${jnum(d.fifthComplementGramMaximumDiagonalError)},"fifthDeflatedLobpcgFullHChecks":$fifthFullHChecks,"fourthDeflatedLanczos":{"probes":${d.fourthDeflatedSlqProbes},"steps":${d.fourthDeflatedSlqSteps},"maximumLockedBasisLeakage":${jnum(d.fourthDeflatedSlqMaximumLockedLeakage)}},"fourthDeflatedSlqCrossCheck":$fourthSlqThresholds,"thirdDeflatedLanczos":{"probes":${d.thirdDeflatedSlqProbes},"steps":${d.thirdDeflatedSlqSteps},"maximumLockedBasisLeakage":${jnum(d.thirdDeflatedSlqMaximumLockedLeakage)}},"thirdDeflatedSlqCrossCheck":$thirdSlqThresholds,"minimumAdditionalRitzValue":${jnum(d.minimumAdditionalRitzValue)},"minimumAdditionalRitzResidual":${jnum(d.minimumAdditionalRitzResidual)},"deflatedLanczos":{"probes":${d.deflatedLanczosProbes},"steps":${d.deflatedLanczosSteps}},"structuralRankCheck":${jstructuralRank(d.structuralRankCheck)},"combined54Subspace":${jcombined54(d.combined54Check)},"additionalCandidates":$candidates,"deflatedSlqCrossCheck":$thresholds}"""
     }
 
     private fun jcg(c:CgResult)=c.history.joinToString(prefix="{\"termination\":${jstr(c.termination)},\"iterations\":${c.history.last().iteration},\"trajectory\":[",postfix="]}"){p->
@@ -2166,6 +2331,21 @@ private fun jcombined54(d: Combined54Check): String {
             cDeflated.lockedSubspaceResidualFrobenius.isFinite())
         assertTrue("C K=8 boundary must lie inside the nine-mode near-zero cluster",
             cDeflated.k8BoundaryInsideLockedNearZeroCluster)
+        assertEquals("C structural graph observation-row count",3300,
+            cDeflated.structuralRankCheck.rows)
+        assertEquals("C structural graph latent-column count",N,
+            cDeflated.structuralRankCheck.columns)
+        assertTrue("C maximum matching must be certified by an equal-size minimum vertex cover",
+            cDeflated.structuralRankCheck.vertexCoverCoversEveryEdge &&
+                cDeflated.structuralRankCheck.minimumVertexCoverSize ==
+                    cDeflated.structuralRankCheck.structuralRank)
+        assertTrue("C sparse structure must establish a substantial nullity lower bound",
+            cDeflated.structuralRankCheck.structuralNullityLowerBound >= 200)
+        assertTrue("Sparse A^T A must agree with the matrix-free normal operator",
+            cDeflated.structuralRankCheck.sparseNormalParityMaximumRelativeError < 1e-10)
+        assertTrue("C sparse structure must contain nonzero and zero columns",
+            cDeflated.structuralRankCheck.nonzeroEntries > 0 &&
+                cDeflated.structuralRankCheck.zeroColumns in 1 until N)
         assertTrue("Deflated projection must be idempotent",
             cDeflated.projectionIdempotenceRelativeError < 1e-10)
         assertTrue("P H P must remain symmetric",
