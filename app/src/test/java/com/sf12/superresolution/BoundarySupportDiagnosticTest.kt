@@ -113,17 +113,38 @@ class BoundarySupportDiagnosticTest {
         val n=m.n; val a=Array(n){DoubleArray(n)}; val v=Array(n){r->DoubleArray(n){c->if(r==c)1.0 else 0.0}}
         for(c in 0 until n) { val e=DoubleArray(n);e[c]=1.0;val col=m.normal(e);for(r in 0 until n)a[r][c]=col[r] }
         for(r in 0 until n) for(c in r+1 until n) {val z=(a[r][c]+a[c][r])*.5;a[r][c]=z;a[c][r]=z}
-        for (sweep in 0 until 100000) {
-            var p=0;var q=1;var largest=0.0
-            for(i in 0 until n)for(j in i+1 until n)if(abs(a[i][j])>largest){largest=abs(a[i][j]);p=i;q=j}
-            var scale=1.0;for(i in 0 until n)scale=maxOf(scale,abs(a[i][i]))
-            if(largest<2e-14*scale) break
-            val tau=(a[q][q]-a[p][p])/(2*a[p][q])
-            val t=if(tau>=0)1/(tau+sqrt(1+tau*tau)) else -1/(-tau+sqrt(1+tau*tau))
-            val c=1/sqrt(1+t*t);val s=t*c;val ap=a[p][p];val aq=a[q][q];val x=a[p][q]
-            a[p][p]=ap-t*x;a[q][q]=aq+t*x;a[p][q]=0.0;a[q][p]=0.0
-            for(k in 0 until n)if(k!=p&&k!=q){val u=a[k][p];val z=a[k][q];a[k][p]=c*u-s*z;a[p][k]=a[k][p];a[k][q]=s*u+c*z;a[q][k]=a[k][q]}
-            for(k in 0 until n){val u=v[k][p];val z=v[k][q];v[k][p]=c*u-s*z;v[k][q]=s*u+c*z}
+        for (sweep in 0 until 80) {
+            var largest = 0.0
+            var diagonalScale = 1.0
+            for (i in 0 until n) {
+                diagonalScale = maxOf(diagonalScale, abs(a[i][i]))
+                for (j in i + 1 until n) largest = maxOf(largest, abs(a[i][j]))
+            }
+            if (largest < 2e-14 * diagonalScale) break
+            val threshold = 2e-14 * diagonalScale
+            for (p in 0 until n - 1) for (q in p + 1 until n) {
+                val apq = a[p][q]
+                if (abs(apq) <= threshold) continue
+                val tau = (a[q][q] - a[p][p]) / (2.0 * apq)
+                val t = if (tau >= 0.0) 1.0 / (tau + sqrt(1.0 + tau * tau))
+                        else -1.0 / (-tau + sqrt(1.0 + tau * tau))
+                val c = 1.0 / sqrt(1.0 + t * t)
+                val s = t * c
+                val app = a[p][p]; val aqq = a[q][q]
+                a[p][p] = app - t * apq
+                a[q][q] = aqq + t * apq
+                a[p][q] = 0.0; a[q][p] = 0.0
+                for (k in 0 until n) if (k != p && k != q) {
+                    val akp = a[k][p]; val akq = a[k][q]
+                    a[k][p] = c * akp - s * akq; a[p][k] = a[k][p]
+                    a[k][q] = s * akp + c * akq; a[q][k] = a[k][q]
+                }
+                for (k in 0 until n) {
+                    val vkp = v[k][p]; val vkq = v[k][q]
+                    v[k][p] = c * vkp - s * vkq
+                    v[k][q] = s * vkp + c * vkq
+                }
+            }
         }
         val order=(0 until n).sortedBy{a[it][it]}
         return Spectrum(DoubleArray(n){a[order[it]][order[it]]},Array(n){r->DoubleArray(n){c->v[r][order[c]]}})
