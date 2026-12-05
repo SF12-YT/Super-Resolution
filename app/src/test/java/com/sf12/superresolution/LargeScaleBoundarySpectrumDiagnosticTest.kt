@@ -957,6 +957,7 @@ private data class Combined54Check(
         val residualMaximumColumnNorm: Double,
         val residualRelativeToOperatorScale: Double,
         val nextComplement: Weak,
+        val nextComplementLambdaMax: Double,
         val nextComplementMaximumLockedLeakage: Double,
         val nextComplementGramMaximumOffDiagonal: Double,
         val nextComplementGramMaximumDiagonalError: Double,
@@ -1650,6 +1651,7 @@ private data class Combined54Check(
             residualRelativeToOperatorScale =
                 combined54ResidualFrobenius / max(1e-30, lambdaMaxEstimate),
             nextComplement = sixthDeflatedLobpcg,
+            nextComplementLambdaMax = lambdaMaxEstimate,
             nextComplementMaximumLockedLeakage = sixthDeflatedLeakage,
             nextComplementGramMaximumOffDiagonal = sixthGramMaxOffDiagonal,
             nextComplementGramMaximumDiagonalError = sixthGramMaxDiagonalError,
@@ -2046,7 +2048,7 @@ private fun jcombined54(d: Combined54Check): String {
         val checks = d.nextComplementFullHChecks.joinToString(prefix = "[", postfix = "]") { c ->
             """{"eigenvalue":${jnum(c.eigenvalue)},"absoluteResidual":${jnum(c.residual)},"operatorScaledResidual":${jnum(c.operatorScaledResidual)},"independenceFraction":${jnum(c.independenceFraction)},"status":${jstr(c.status)}}"""
         }
-        return """{"basisCount":${d.basisCount},"gramMaximumDiagonalError":${jnum(d.gramMaximumDiagonalError)},"gramMaximumOffDiagonal":${jnum(d.gramMaximumOffDiagonal)},"gramEigenvalueBounds":[${jnum(d.gramMinimumEigenvalue)},${jnum(d.gramMaximumEigenvalue)}],"rayleighCompressionEigenvalues":${jarr(d.compressionEigenvalues.asIterable())},"rayleighCompressionEigenvalueRange":[${jnum(d.compressionEigenvalues.minOrNull() ?: Double.NaN)},${jnum(d.compressionEigenvalues.maxOrNull() ?: Double.NaN)}],"invariantSubspaceResidualFrobenius":${jnum(d.residualFrobenius)},"invariantSubspaceResidualMaximumColumnNorm":${jnum(d.residualMaximumColumnNorm)},"invariantSubspaceResidualRelativeToOperatorScale":${jnum(d.residualRelativeToOperatorScale)},"nextComplementLobpcg":${jweak(d.nextComplement, d.nextComplement.values.maxOrNull() ?: 1.0)},"nextComplementMaximumLockedLeakage":${jnum(d.nextComplementMaximumLockedLeakage)},"nextComplementGramMaximumOffDiagonal":${jnum(d.nextComplementGramMaximumOffDiagonal)},"nextComplementGramMaximumDiagonalError":${jnum(d.nextComplementGramMaximumDiagonalError)},"nextComplementFullHChecks":$checks,"nextComplementConfirmedNearZeroCount":${d.nextComplementConfirmedCount},"nextComplementBorderlineCount":${d.nextComplementBorderlineCount},"interpretation":"The 54-D Rayleigh compression and residual verify this computed subspace and the complement search; neither provides a global nullity upper bound or a certified lower bound for the 55th eigenvalue."}"""
+        return """{"basisCount":${d.basisCount},"gramMaximumDiagonalError":${jnum(d.gramMaximumDiagonalError)},"gramMaximumOffDiagonal":${jnum(d.gramMaximumOffDiagonal)},"gramEigenvalueBounds":[${jnum(d.gramMinimumEigenvalue)},${jnum(d.gramMaximumEigenvalue)}],"rayleighCompressionEigenvalues":${jarr(d.compressionEigenvalues.asIterable())},"rayleighCompressionEigenvalueRange":[${jnum(d.compressionEigenvalues.minOrNull() ?: Double.NaN)},${jnum(d.compressionEigenvalues.maxOrNull() ?: Double.NaN)}],"invariantSubspaceResidualFrobenius":${jnum(d.residualFrobenius)},"invariantSubspaceResidualMaximumColumnNorm":${jnum(d.residualMaximumColumnNorm)},"invariantSubspaceResidualRelativeToOperatorScale":${jnum(d.residualRelativeToOperatorScale)},"nextComplementLobpcg":${jweak(d.nextComplement, d.nextComplementLambdaMax)},"nextComplementMaximumLockedLeakage":${jnum(d.nextComplementMaximumLockedLeakage)},"nextComplementGramMaximumOffDiagonal":${jnum(d.nextComplementGramMaximumOffDiagonal)},"nextComplementGramMaximumDiagonalError":${jnum(d.nextComplementGramMaximumDiagonalError)},"nextComplementFullHChecks":$checks,"nextComplementConfirmedNearZeroCount":${d.nextComplementConfirmedCount},"nextComplementBorderlineCount":${d.nextComplementBorderlineCount},"interpretation":"The 54-D Rayleigh compression and residual verify this computed subspace and the complement search; neither provides a global nullity upper bound or a certified lower bound for the 55th eigenvalue."}"""
     }
 
     private fun jdeflated(d: DeflatedNullspace): String {
