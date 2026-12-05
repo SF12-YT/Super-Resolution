@@ -1242,6 +1242,17 @@ class LargeScaleBoundarySpectrumDiagnosticTest {
             "\"unresolvedSpectralEnvelopeFromNearestRitz\":[${jnum(r.envelopeLow)},${jnum(r.envelopeHigh)}],"+
             "\"status\":${jstr(r.status)}}"
     }
+
+    private fun jdeflated(d: DeflatedNullspace): String {
+        val candidates = d.additionalCandidates.joinToString(prefix = "[", postfix = "]") { c ->
+            """{"eigenvalue":${jnum(c.eigenvalue)},"absoluteResidual":${jnum(c.residual)},"operatorScaledResidual":${jnum(c.operatorScaledResidual)},"independenceFraction":${jnum(c.independenceFraction)},"status":${jstr(c.status)}}"""
+        }
+        val thresholds = d.slqThresholds.joinToString(prefix = "[", postfix = "]") { r ->
+            """{"factor":${jnum(r.factor)},"threshold":${jnum(r.threshold)},"estimatedAdditionalEigenvaluesBelow":${jnum(r.estimatedAdditionalEigenvaluesBelow)},"confidence95HalfWidth":${jnum(r.confidence95HalfWidth)},"straddlingRitzIntervalCount":${r.straddlingIntervals},"status":${jstr(r.status)}}"""
+        }
+        return """{"lockedModeCount":${d.lockedModeCount},"lockedConfirmedLowerBound":${d.lockedConfirmedLowerBound},"additionalConfirmedNearZeroCandidates":${d.additionalConfirmedCount},"additionalBorderlineCandidates":${d.additionalBorderlineCount},"observedCandidateCountLowerBound":${d.candidateCountLowerBound},"observedCandidateCountUpperBound":${d.observedCandidateCountUpperBound},"globalNullityUpperBoundCertified":${d.globalNullityUpperBoundCertified},"k8BoundaryInsideLockedNearZeroCluster":${d.k8BoundaryInsideLockedNearZeroCluster},"maxLockedDiagonalError":${jnum(d.maxLockedDiagonalError)},"maxLockedOffDiagonal":${jnum(d.maxLockedOffDiagonal)},"lockedGramEigenvalueBounds":[${jnum(d.lockedGramMinimumEigenvalue)},${jnum(d.lockedGramMaximumEigenvalue)}],"lockedSubspaceResidualFrobenius":${jnum(d.lockedSubspaceResidualFrobenius)},"projectionIdempotenceRelativeError":${jnum(d.projectionIdempotenceRelativeError)},"projectedSymmetryRelativeError":${jnum(d.projectedSymmetryRelativeError)},"projectedPsdRayleigh":${jnum(d.projectedPsdRayleigh)},"maxDeflatedLanczosBasisLeakage":${jnum(d.maxDeflatedBasisLeakage)},"minimumAdditionalRitzValue":${jnum(d.minimumAdditionalRitzValue)},"minimumAdditionalRitzResidual":${jnum(d.minimumAdditionalRitzResidual)},"deflatedLanczos":{"probes":${d.deflatedLanczosProbes},"steps":${d.deflatedLanczosSteps}},"additionalCandidates":$candidates,"deflatedSlqCrossCheck":$thresholds}"""
+    }
+
     private fun jcg(c:CgResult)=c.history.joinToString(prefix="{\"termination\":${jstr(c.termination)},\"iterations\":${c.history.last().iteration},\"trajectory\":[",postfix="]}"){p->
         "{\"iteration\":${p.iteration},\"objective\":${jnum(p.objective)},"+
             "\"objectivePerMeasurement\":${jnum(p.normalizedObjective)},\"gradientNorm\":${jnum(p.gradientNorm)},"+
@@ -1304,6 +1315,33 @@ class LargeScaleBoundarySpectrumDiagnosticTest {
             ranks[m.mode]=rank
             weaks[m.mode]=weak
         }
+
+
+        val cModel = models.single { it.mode == Mode.C_INTERIOR }
+        val cWeak = weaks.getValue(Mode.C_INTERIOR)
+        val cDeflated = deflatedNullspaceDiagnostic(
+            cModel, cWeak.vectors, cWeak.values, cWeak.residuals,
+            ranks.getValue(Mode.C_INTERIOR).lambdaMax
+        )
+        assertEquals("C must retain all nine locked Ritz vectors", K + 1, cDeflated.lockedModeCount)
+        assertEquals("All nine C candidates must clear strict residual/scale bounds",
+            K + 1, cDeflated.lockedConfirmedLowerBound)
+        assertTrue("C locked Ritz vectors must be linearly independent",
+            cDeflated.lockedGramMinimumEigenvalue > 0.99)
+        assertTrue("C locked Ritz Gram matrix must remain orthogonal",
+            cDeflated.maxLockedOffDiagonal < 1e-8 && cDeflated.maxLockedDiagonalError < 1e-8)
+        assertTrue("C locked subspace residual must remain finite",
+            cDeflated.lockedSubspaceResidualFrobenius.isFinite())
+        assertTrue("C K=8 boundary must lie inside the nine-mode near-zero cluster",
+            cDeflated.k8BoundaryInsideLockedNearZeroCluster)
+        assertTrue("Deflated projection must be idempotent",
+            cDeflated.projectionIdempotenceRelativeError < 1e-10)
+        assertTrue("P H P must remain symmetric",
+            cDeflated.projectedSymmetryRelativeError < 1e-10)
+        assertTrue("P H P must remain positive semidefinite within tolerance",
+            cDeflated.projectedPsdRayleigh >= -1e-10)
+        assertTrue("C deflated Lanczos must remain orthogonal to locked modes",
+            cDeflated.maxDeflatedBasisLeakage < 1e-8)
 
         val cg=mutableMapOf<Mode,CgResult>()
         for(m in models){
@@ -1380,7 +1418,7 @@ class LargeScaleBoundarySpectrumDiagnosticTest {
             "\"rankToleranceFactors\":${jarr(RANK_FACTORS.asIterable())},\"truthSeed\":$SEED,\"initialEstimateSeed\":${SEED+1},"+
             "\"motionFieldPhases\":[0.0,0.67,1.34,2.0100000000000002,2.68],\"motionFields\":${jmotion(fields)},"+
             "\"cg\":{\"maxIterations\":$CG_LIMIT,\"relativeGradientTolerance\":$CG_REL,\"absoluteGradientTolerance\":$CG_ABS}},"+
-            "\"systems\":$systemJson,\"principalAnglesStatus\":${jstr(anglesStatus)},\"principalAngles\":${jangles(angles)},\"principalAnglesWithheldComparisons\":${withheldAngleComparisons.joinToString(prefix="[",postfix="]"){jstr(it)}},"+
+            "\"systems\":$systemJson,\"cDeflatedNullspace\":\${jdeflated(cDeflated)},\"principalAnglesStatus\":${jstr(anglesStatus)},\"principalAngles\":${jangles(angles)},\"principalAnglesWithheldComparisons\":${withheldAngleComparisons.joinToString(prefix="[",postfix="]"){jstr(it)}},"+
             "\"rankWarning\":\"SLQ counts remain separate broad-spectrum stochastic estimates, not certified numerical ranks. C has near-zero Ritz pairs but the residual intervals do not separate the predeclared K=8 subspace from the next Ritz pair; C principal-angle comparisons are withheld. A/B principal angles are provisional diagnostics based on residual-separated K-subspaces, not exact rank or subspace certificates. K was fixed before spectral analysis.\"}"
         val workspace=System.getenv("GITHUB_WORKSPACE")
         val report=if(!workspace.isNullOrBlank()) File(workspace,"app/build/reports/sr-abc-3072.json")
