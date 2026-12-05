@@ -25,7 +25,7 @@ class LargeScaleBoundarySpectrumDiagnosticTest {
         const val FRAMES = 5
         const val K = 8
         const val STARTS = 4
-        const val LANCZOS_M = 128
+        const val LANCZOS_M = 256
         const val CANDIDATES = 12
         const val SLQ_PROBES = 8
         const val SLQ_COARSE = 48
