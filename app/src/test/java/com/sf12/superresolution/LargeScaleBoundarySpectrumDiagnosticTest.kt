@@ -797,9 +797,30 @@ private data class ModularPrimeRank(
     private data class LiftedSingularRitz(
         val check: SingularRitzCheck, val leftVector: DoubleArray, val rightVector: DoubleArray
     )
+    private data class CorrectionExpansionAttempt(
+        val sourceSide: String,
+        val sourceResidualInnovationNorm: Double,
+        val pairedImageNormBeforeOrthogonalization: Double,
+        val pairedImageInnovationNormAfterOrthogonalization: Double,
+        val pairedImageInnovationFraction: Double,
+        val pairedBasisOrthogonalityLeakage: Double,
+        val accepted: Boolean
+    )
+    private data class CorrectionExpansionTrace(
+        val retainedPairIndex: Int,
+        val singularValueRitz: Double,
+        val rawLeftResidualNorm: Double,
+        val leftResidualInnovationNorm: Double,
+        val leftResidualInnovationFraction: Double,
+        val rawRightResidualNorm: Double,
+        val rightResidualInnovationNorm: Double,
+        val rightResidualInnovationFraction: Double,
+        val attempts: List<CorrectionExpansionAttempt>
+    )
     private data class ThickRestartIteration(
         val restart: Int, val projectedDimension: Int,
         val smallestRitzPairs: List<SingularRitzCheck>, val appendedCorrectionPairs: Int,
+        val correctionExpansionTrace: List<CorrectionExpansionTrace>,
         val maximumRelativeChangeFromPreviousRestart: Double?
     )
     private data class ThickRestartedGolubKahanDiagnostic(
@@ -917,51 +938,74 @@ private data class ModularPrimeRank(
                 largest
             }
             if (restart == restartCount) {
-                history += ThickRestartIteration(restart, rightBasis.size, weakest, 0, relativeChange)
+                history += ThickRestartIteration(
+                    restart, rightBasis.size, weakest, 0, emptyList(), relativeChange
+                )
                 break
             }
             val retained = lifted.take(retainedPairs)
             val restartedLeft = retained.map { it.leftVector.copyOf() }.toMutableList()
             val restartedRight = retained.map { it.rightVector.copyOf() }.toMutableList()
             var appended = 0
-            for (pair in retained) {
+            val expansionTrace = mutableListOf<CorrectionExpansionTrace>()
+            for ((retainedIndex, pair) in retained.withIndex()) {
                 val sigma = pair.check.singularValueRitz
                 val rLeft = sparseMeasurementApply(rows, pair.rightVector)
                 axpy(rLeft, -sigma, pair.leftVector)
-                maximumLeakage = max(maximumLeakage, reorthogonalize(rLeft, restartedLeft))
                 val rRight = sparseMeasurementAdjoint(rows, pair.leftVector, columnCount)
                 axpy(rRight, -sigma, pair.rightVector)
+
+                // Raw norms precede projection; post-pass norms are the independent innovations.
+                val rawLeftResidualNorm = norm(rLeft)
+                val rawRightResidualNorm = norm(rRight)
+                maximumLeakage = max(maximumLeakage, reorthogonalize(rLeft, restartedLeft))
                 maximumLeakage = max(maximumLeakage, reorthogonalize(rRight, restartedRight))
                 val nl = norm(rLeft)
                 val nr = norm(rRight)
+                val leftInnovationFraction =
+                    if (rawLeftResidualNorm > 0.0) nl / rawLeftResidualNorm else 0.0
+                val rightInnovationFraction =
+                    if (rawRightResidualNorm > 0.0) nr / rawRightResidualNorm else 0.0
 
-                // A projected left Ritz vector is C*v/sigma, so the left residual
-                // can be zero by construction. Expand from whichever side has a
-                // usable residual, then create its paired vector with A or A^T.
+                // Keep the original expansion policy; record how much independent
+                // source innovation and paired opposite-operator image survive.
                 var leftCorrection: DoubleArray? = null
                 var rightCorrection: DoubleArray? = null
+                val attempts = mutableListOf<CorrectionExpansionAttempt>()
                 if (nr >= nl && nr > 1e-12 && nr.isFinite()) {
                     val candidateRight = scale(rRight, 1.0 / nr)
                     val candidateLeft = sparseMeasurementApply(rows, candidateRight)
-                    maximumLeakage = max(
-                        maximumLeakage, reorthogonalize(candidateLeft, restartedLeft)
-                    )
+                    val pairedImageNorm = norm(candidateLeft)
+                    val pairedLeakage = reorthogonalize(candidateLeft, restartedLeft)
+                    maximumLeakage = max(maximumLeakage, pairedLeakage)
                     val candidateLeftNorm = norm(candidateLeft)
-                    if (candidateLeftNorm > 1e-12 && candidateLeftNorm.isFinite()) {
+                    val pairedImageFraction =
+                        if (pairedImageNorm > 0.0) candidateLeftNorm / pairedImageNorm else 0.0
+                    val accepted = candidateLeftNorm > 1e-12 && candidateLeftNorm.isFinite()
+                    attempts += CorrectionExpansionAttempt(
+                        "RIGHT_RESIDUAL_A_C", nr, pairedImageNorm, candidateLeftNorm,
+                        pairedImageFraction, pairedLeakage, accepted
+                    )
+                    if (accepted) {
                         rightCorrection = candidateRight
                         leftCorrection = scale(candidateLeft, 1.0 / candidateLeftNorm)
                     }
                 }
-                if (leftCorrection == null &&
-                    nl > 1e-12 && nl.isFinite()
-                ) {
+                if (leftCorrection == null && nl > 1e-12 && nl.isFinite()) {
                     val candidateLeft = scale(rLeft, 1.0 / nl)
                     val candidateRight = sparseMeasurementAdjoint(rows, candidateLeft, columnCount)
-                    maximumLeakage = max(
-                        maximumLeakage, reorthogonalize(candidateRight, restartedRight)
-                    )
+                    val pairedImageNorm = norm(candidateRight)
+                    val pairedLeakage = reorthogonalize(candidateRight, restartedRight)
+                    maximumLeakage = max(maximumLeakage, pairedLeakage)
                     val candidateRightNorm = norm(candidateRight)
-                    if (candidateRightNorm > 1e-12 && candidateRightNorm.isFinite()) {
+                    val pairedImageFraction =
+                        if (pairedImageNorm > 0.0) candidateRightNorm / pairedImageNorm else 0.0
+                    val accepted = candidateRightNorm > 1e-12 && candidateRightNorm.isFinite()
+                    attempts += CorrectionExpansionAttempt(
+                        "LEFT_RESIDUAL_A_C_TRANSPOSE", nl, pairedImageNorm, candidateRightNorm,
+                        pairedImageFraction, pairedLeakage, accepted
+                    )
+                    if (accepted) {
                         leftCorrection = candidateLeft
                         rightCorrection = scale(candidateRight, 1.0 / candidateRightNorm)
                     }
@@ -971,8 +1015,16 @@ private data class ModularPrimeRank(
                     restartedRight += rightCorrection
                     appended++
                 }
+                expansionTrace += CorrectionExpansionTrace(
+                    retainedIndex, sigma,
+                    rawLeftResidualNorm, nl, leftInnovationFraction,
+                    rawRightResidualNorm, nr, rightInnovationFraction,
+                    attempts
+                )
             }
-            history += ThickRestartIteration(restart, rightBasis.size, weakest, appended, relativeChange)
+            history += ThickRestartIteration(
+                restart, rightBasis.size, weakest, appended, expansionTrace, relativeChange
+            )
             previousSmallest = currentValues
             if (appended == 0) break
             leftBasis.clear()
@@ -2863,10 +2915,16 @@ private fun jgolubKahan(d: GolubKahanDiagnostic): String {
             val pairs = step.smallestRitzPairs.joinToString(prefix = "[", postfix = "]") { p ->
                 """{"singularValueRitz":${jnum(p.singularValueRitz)},"leftResidualNorm":${jnum(p.leftResidualNorm)},"rightResidualNorm":${jnum(p.rightResidualNorm)},"relativeTwoSidedResidual":${jnum(p.relativeTwoSidedResidual)}}"""
             }
+            val expansionTrace = step.correctionExpansionTrace.joinToString(prefix = "[", postfix = "]") { trace ->
+                val attempts = trace.attempts.joinToString(prefix = "[", postfix = "]") { attempt ->
+                    """{"sourceSide":${jstr(attempt.sourceSide)},"sourceResidualInnovationNorm":${jnum(attempt.sourceResidualInnovationNorm)},"pairedImageNormBeforeOrthogonalization":${jnum(attempt.pairedImageNormBeforeOrthogonalization)},"pairedImageInnovationNormAfterOrthogonalization":${jnum(attempt.pairedImageInnovationNormAfterOrthogonalization)},"pairedImageInnovationFraction":${jnum(attempt.pairedImageInnovationFraction)},"pairedBasisOrthogonalityLeakage":${jnum(attempt.pairedBasisOrthogonalityLeakage)},"accepted":${attempt.accepted}}"""
+                }
+                """{"retainedPairIndex":${trace.retainedPairIndex},"singularValueRitz":${jnum(trace.singularValueRitz)},"rawLeftResidualNorm":${jnum(trace.rawLeftResidualNorm)},"leftResidualInnovationNormAfterOrthogonalization":${jnum(trace.leftResidualInnovationNorm)},"leftResidualInnovationFraction":${jnum(trace.leftResidualInnovationFraction)},"rawRightResidualNorm":${jnum(trace.rawRightResidualNorm)},"rightResidualInnovationNormAfterOrthogonalization":${jnum(trace.rightResidualInnovationNorm)},"rightResidualInnovationFraction":${jnum(trace.rightResidualInnovationFraction)},"attempts":$attempts}"""
+            }
             val change = step.maximumRelativeChangeFromPreviousRestart?.let { jnum(it) } ?: "null"
-            """{"restart":${step.restart},"projectedDimension":${step.projectedDimension},"appendedCorrectionPairs":${step.appendedCorrectionPairs},"maximumRelativeChangeFromPreviousRestart":$change,"smallestRitzPairs":$pairs}"""
+            """{"restart":${step.restart},"projectedDimension":${step.projectedDimension},"appendedCorrectionPairs":${step.appendedCorrectionPairs},"maximumRelativeChangeFromPreviousRestart":$change,"correctionExpansionTrace":$expansionTrace,"smallestRitzPairs":$pairs}"""
         }
-        return """{"rows":${d.rows},"columns":${d.columns},"startingSeed":${d.startingSeed},"requestedInitialKrylovPairs":${d.requestedInitialKrylovPairs},"actualInitialKrylovPairs":${d.actualInitialKrylovPairs},"requestedRestarts":${d.requestedRestarts},"actualRestarts":${d.actualRestarts},"retainedRitzPairs":${d.retainedRitzPairs},"maximumBasisOrthogonalityLeakage":${jnum(d.maximumBasisOrthogonalityLeakage)},"initialCompatibleLeftVectorNorm":${jnum(d.initialCompatibleLeftVectorNorm)},"rowSpacePreservedByConstruction":${d.rowSpacePreservedByConstruction},"initialization":"u0=normalize(A_C z); v1=normalize(A_C^T u0), u0 in range(A_C)","rightSpaceInvariant":"right vectors are A_C^T images or row-space combinations and A_C^T residuals; no numerical nullspace projector is assembled","method":"THICK_RESTARTED_TWO_SIDED_RESIDUAL_EXPANSION_WITH_REFINED_PROJECTED_CORE_SVD","operatorApplication":"direct A_C and A_C^T; no global A_C^T A_C formation","relativeResidualTolerance":${d.relativeResidualTolerance},"relativeStabilityTolerance":${d.relativeStabilityTolerance},"weakestRitzPairsConverged":${d.weakestRitzPairsConverged},"stableAcrossLastRestarts":${d.stableAcrossLastRestarts},"iterations":$history,"interpretation":"Unresolved unless both original-operator residuals pass the two-sided tolerance and weakest Ritz values are stable across the last restarts; no smallest-nonzero singular value is inferred from projected values alone."}"""
+        return """{"rows":${d.rows},"columns":${d.columns},"startingSeed":${d.startingSeed},"requestedInitialKrylovPairs":${d.requestedInitialKrylovPairs},"actualInitialKrylovPairs":${d.actualInitialKrylovPairs},"requestedRestarts":${d.requestedRestarts},"actualRestarts":${d.actualRestarts},"retainedRitzPairs":${d.retainedRitzPairs},"maximumBasisOrthogonalityLeakage":${jnum(d.maximumBasisOrthogonalityLeakage)},"initialCompatibleLeftVectorNorm":${jnum(d.initialCompatibleLeftVectorNorm)},"rowSpacePreservedByConstruction":${d.rowSpacePreservedByConstruction},"initialization":"u0=normalize(A_C z); v1=normalize(A_C^T u0), u0 in range(A_C)","rightSpaceInvariant":"right vectors are A_C^T images or row-space combinations and A_C^T residuals; no numerical nullspace projector is assembled","method":"THICK_RESTARTED_TWO_SIDED_RESIDUAL_EXPANSION_WITH_REFINED_PROJECTED_CORE_SVD_WITH_ORTHOGONAL_INNOVATION_TRACE","operatorApplication":"direct A_C and A_C^T; no global A_C^T A_C formation","relativeResidualTolerance":${d.relativeResidualTolerance},"relativeStabilityTolerance":${d.relativeStabilityTolerance},"weakestRitzPairsConverged":${d.weakestRitzPairsConverged},"stableAcrossLastRestarts":${d.stableAcrossLastRestarts},"iterations":$history,"interpretation":"Trace distinguishes raw residual size, independent innovation after two-pass orthogonalization, and the innovation retained when the paired opposite-operator image is orthogonalized against the other side. All reported convergence thresholds remain unchanged; no smallest-nonzero singular value is inferred unless both two-sided residual and cross-restart stability gates pass."}"""
     }
 
     private fun jstructuralRank(s: StructuralRankCheck): String {
@@ -3008,15 +3066,34 @@ private fun jcombined54(d: Combined54Check): String {
             cThickRestartedGolubKahan.iterations.size >= 2)
         assertEquals("C thick-restarted diagnostic reports eight weakest pairs", 8,
             cThickRestartedGolubKahan.iterations.last().smallestRitzPairs.size)
-        assertTrue("C thick-restarted values and two-sided residuals must be finite",
+        assertTrue("C thick-restarted values, residuals and expansion trace must be finite",
             cThickRestartedGolubKahan.iterations.all { step ->
                 step.smallestRitzPairs.all { pair ->
                     pair.singularValueRitz.isFinite() && pair.singularValueRitz > 0.0 &&
                         pair.leftResidualNorm.isFinite() && pair.rightResidualNorm.isFinite() &&
                         pair.relativeTwoSidedResidual.isFinite()
+                } && step.correctionExpansionTrace.all { trace ->
+                    trace.singularValueRitz.isFinite() &&
+                        trace.rawLeftResidualNorm.isFinite() &&
+                        trace.leftResidualInnovationNorm.isFinite() &&
+                        trace.leftResidualInnovationFraction.isFinite() &&
+                        trace.rawRightResidualNorm.isFinite() &&
+                        trace.rightResidualInnovationNorm.isFinite() &&
+                        trace.rightResidualInnovationFraction.isFinite() &&
+                        trace.attempts.all { attempt ->
+                            attempt.sourceResidualInnovationNorm.isFinite() &&
+                                attempt.pairedImageNormBeforeOrthogonalization.isFinite() &&
+                                attempt.pairedImageInnovationNormAfterOrthogonalization.isFinite() &&
+                                attempt.pairedImageInnovationFraction.isFinite() &&
+                                attempt.pairedBasisOrthogonalityLeakage.isFinite()
+                        }
                 } && (step.maximumRelativeChangeFromPreviousRestart == null ||
                     step.maximumRelativeChangeFromPreviousRestart.isFinite())
             })
+        assertTrue("C each restart must trace all retained correction candidates",
+            cThickRestartedGolubKahan.iterations
+                .filter { it.correctionExpansionTrace.isNotEmpty() }
+                .all { it.correctionExpansionTrace.size == 12 })
         assertEquals("C Golub-Kahan measurement-row count", 3300, cGolubKahan.rows)
         assertEquals("C Golub-Kahan latent-column count", N, cGolubKahan.columns)
         assertEquals("C Golub-Kahan iteration count", 256, cGolubKahan.steps)
@@ -3269,7 +3346,7 @@ private fun jcombined54(d: Combined54Check): String {
                 "\"adjointRelativeErrors\":${jarr(parity.getValue(m.mode))},\"lambdaMaxEstimate\":${jnum(r.lambdaMax)},"+
                 "\"weakSubspace\":${jweak(w,r.lambdaMax)},\"rankToleranceSweep\":${jrank(r.lines)},\"cg\":${jcg(c)}}"
         }
-        val json="{\"schema\":\"sr-abc-3072-v4\",\"configuration\":{"+
+        val json="{\"schema\":\"sr-abc-3072-v5\",\"configuration\":{"+
             "\"latentWidth\":$HR_W,\"latentHeight\":$HR_H,\"latentVariables\":$N,"+
             "\"observationWidth\":$LR_W,\"observationHeight\":$LR_H,\"scale\":$SCALE,\"frames\":$FRAMES,"+
             "\"identityPsf\":[1.0],\"normalOperatorEigenvaluesAreSquaredSingularValues\":true,\"observationSource\":\"A_ZERO_EXTENSION_SHARED_RAW_BURST\","+
