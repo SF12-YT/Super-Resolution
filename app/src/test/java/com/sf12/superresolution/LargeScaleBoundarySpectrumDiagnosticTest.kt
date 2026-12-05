@@ -24,9 +24,12 @@ class LargeScaleBoundarySpectrumDiagnosticTest {
         const val N = HR_W * HR_H
         const val FRAMES = 5
         const val K = 8
-        const val STARTS = 4
-        const val LANCZOS_M = 256
-        const val CANDIDATES = 12
+        const val EIGEN_BLOCK_SIZE = 12
+        const val EIGEN_MAX_ITERATIONS = 650
+        const val PRECONDITIONER_TILE_SIZE = 8
+        const val PRECONDITIONER_SHIFT_FACTOR = 1e-7
+        const val EIGEN_RELATIVE_RESIDUAL_TOLERANCE = 2e-3
+        const val EIGEN_ABSOLUTE_RESIDUAL_TOLERANCE = 1e-9
         const val SLQ_PROBES = 8
         const val SLQ_COARSE = 48
         const val SLQ_FINE = 72
@@ -362,60 +365,469 @@ class LargeScaleBoundarySpectrumDiagnosticTest {
         return Lanczos(basis,diagonal.toDoubleArray(),off.toDoubleArray(),terminal)
     }
 
-    private data class Weak(
-        val values: DoubleArray, val residuals: DoubleArray,
-        val relativeResiduals: DoubleArray,
-        val vectors: Array<DoubleArray>, val lowerGap: Double,
-        val upperGap: Double, val poolDimension: Int
+    private data class MeasurementRow(
+        val outputIndex: Int,
+        val indices: IntArray,
+        val weights: DoubleArray
     )
 
-    private fun weakSubspace(model: SystemModel): Weak {
-        val candidates=mutableListOf<Pair<Double,DoubleArray>>()
-        for(startIndex in 0 until STARTS) {
-            val random=Random(SEED+1000+startIndex)
-            val start=DoubleArray(N){random.nextDouble(-1.0,1.0)}
-            val run=lanczos({x->scale(model.normal(x),-1.0)},start,LANCZOS_M)
-            val eig=tridiagonalEigen(run.diagonal,run.off)
-            val count=minOf(CANDIDATES,eig.values.size)
-            for(index in eig.values.size-count until eig.values.size) {
-                val vector=DoubleArray(N)
-                for(j in run.basis.indices) axpy(vector,eig.vectors[j][index],run.basis[j])
-                candidates += (-eig.values[index]) to vector
+    private data class EigenBasisVector(
+        val vector: DoubleArray,
+        val normal: DoubleArray
+    )
+
+    private data class RitzBlock(
+        val values: DoubleArray,
+        val basis: List<EigenBasisVector>,
+        /** Row = search-space vector; column = Ritz pair. */
+        val coefficients: Array<DoubleArray>
+    )
+
+    private data class Weak(
+        val values: DoubleArray,
+        val residuals: DoubleArray,
+        val relativeResiduals: DoubleArray,
+        val operatorScaledResiduals: DoubleArray,
+        val vectors: Array<DoubleArray>,
+        val lowerGap: Double,
+        val upperGap: Double,
+        val iterations: Int,
+        val termination: String,
+        val converged: Boolean,
+        val preconditionerShift: Double,
+        val blockSize: Int,
+        val tileSize: Int,
+        val rowParityMaximumError: Double
+    )
+
+    /**
+     * Block-Jacobi approximation to H=A^T A. Each local block is the exact
+     * principal block of H for an 8x8 HR tile, assembled from the same
+     * measurement stencils used by the forward operator. A positive shift is
+     * used only in this preconditioner; the Rayleigh-Ritz operator remains H.
+     */
+    private class BlockTilePreconditioner(
+        private val width: Int,
+        private val height: Int,
+        private val tileSize: Int,
+        private val lowerFactors: Array<DoubleArray>,
+        val shift: Double
+    ) {
+        private val tilesX = width / tileSize
+        private val tilesY = height / tileSize
+        private val blockElements = tileSize * tileSize
+        private val blockSquares = blockElements * blockElements
+
+        fun apply(input: DoubleArray): DoubleArray {
+            require(input.size == width * height)
+            val output = DoubleArray(input.size)
+            val forward = DoubleArray(blockElements)
+            val solved = DoubleArray(blockElements)
+
+            for (tileY in 0 until tilesY) {
+                for (tileX in 0 until tilesX) {
+                    val tileIndex = tileY * tilesX + tileX
+                    val lower = lowerFactors[tileIndex]
+                    for (i in 0 until blockElements) {
+                        val localY = i / tileSize
+                        val localX = i % tileSize
+                        val globalIndex = (tileY * tileSize + localY) * width +
+                            tileX * tileSize + localX
+                        var value = input[globalIndex]
+                        val rowOffset = i * blockElements
+                        for (j in 0 until i) value -= lower[rowOffset + j] * forward[j]
+                        forward[i] = value / lower[rowOffset + i]
+                    }
+
+                    for (i in blockElements - 1 downTo 0) {
+                        var value = forward[i]
+                        for (j in i + 1 until blockElements) {
+                            value -= lower[j * blockElements + i] * solved[j]
+                        }
+                        solved[i] = value / lower[i * blockElements + i]
+                    }
+
+                    for (i in 0 until blockElements) {
+                        val localY = i / tileSize
+                        val localX = i % tileSize
+                        val globalIndex = (tileY * tileSize + localY) * width +
+                            tileX * tileSize + localX
+                        output[globalIndex] = solved[i]
+                    }
+                }
+            }
+            return output
+        }
+    }
+
+    /**
+     * Reconstruct the exact sparse rows of A from the repository's backward
+     * warp coordinates and area-integration stencil. This is used only to
+     * assemble the block preconditioner, never as a replacement forward model.
+     */
+    private fun measurementRows(
+        mode: Mode,
+        fields: List<MotionSetup>
+    ): List<List<MeasurementRow>> {
+        val result = ArrayList<List<MeasurementRow>>(fields.size)
+        val areaWeight = 1.0 / (SCALE.toDouble() * SCALE.toDouble())
+
+        for (setup in fields) {
+            val grid = SrMotionWarpGrid.fromMotionField(setup.field, SCALE)
+            val frameRows = ArrayList<MeasurementRow>(LR_W * LR_H)
+            for (lowY in 0 until LR_H) {
+                for (lowX in 0 until LR_W) {
+                    if (mode == Mode.C_INTERIOR &&
+                        (lowX == 0 || lowX == LR_W - 1 || lowY == 0 || lowY == LR_H - 1)
+                    ) continue
+
+                    val accumulated = LinkedHashMap<Int, Double>()
+                    for (subY in 0 until SCALE) {
+                        for (subX in 0 until SCALE) {
+                            val highY = lowY * SCALE + subY
+                            val highX = lowX * SCALE + subX
+                            val outputIndex = highY * HR_W + highX
+                            val sourceX = grid.sourceX[outputIndex]
+                            val sourceY = grid.sourceY[outputIndex]
+                            val x0 = kotlin.math.floor(sourceX).toInt()
+                            val y0 = kotlin.math.floor(sourceY).toInt()
+                            val fx = sourceX - x0.toDouble()
+                            val fy = sourceY - y0.toDouble()
+
+                            for (tapY in 0..1) {
+                                val rawY = y0 + tapY
+                                val wy = if (tapY == 0) 1.0 - fy else fy
+                                for (tapX in 0..1) {
+                                    val rawX = x0 + tapX
+                                    val wx = if (tapX == 0) 1.0 - fx else fx
+                                    val sourceIndex = if (mode == Mode.B_CLAMPED) {
+                                        rawY.coerceIn(0, HR_H - 1) * HR_W +
+                                            rawX.coerceIn(0, HR_W - 1)
+                                    } else {
+                                        if (rawY !in 0 until HR_H || rawX !in 0 until HR_W) {
+                                            continue
+                                        }
+                                        rawY * HR_W + rawX
+                                    }
+                                    val weight = areaWeight * wy * wx
+                                    accumulated[sourceIndex] =
+                                        (accumulated[sourceIndex] ?: 0.0) + weight
+                                }
+                            }
+                        }
+                    }
+
+                    val nonzero = accumulated.entries.filter { it.value != 0.0 }
+                    frameRows += MeasurementRow(
+                        outputIndex = lowY * LR_W + lowX,
+                        indices = IntArray(nonzero.size) { nonzero[it].key },
+                        weights = DoubleArray(nonzero.size) { nonzero[it].value }
+                    )
+                }
+            }
+            result += frameRows
+        }
+        return result
+    }
+
+    private fun buildBlockPreconditioner(
+        model: SystemModel,
+        fields: List<MotionSetup>,
+        lambdaMaxEstimate: Double,
+        probe: DoubleArray
+    ): Pair<BlockTilePreconditioner, Double> {
+        val rowsByFrame = measurementRows(model.mode, fields)
+        assertEquals(model.measurements, rowsByFrame.sumOf { it.size })
+
+        // Prove that the row stencils used for preconditioning reproduce the
+        // actual repository forward operators on a deterministic probe.
+        var maximumRowError = 0.0
+        for (frameIndex in model.frames.indices) {
+            val predicted = model.frames[frameIndex].apply(probe)
+            for (row in rowsByFrame[frameIndex]) {
+                var reconstructed = 0.0
+                for (i in row.indices.indices) {
+                    reconstructed += row.weights[i] * probe[row.indices[i]]
+                }
+                maximumRowError = max(maximumRowError, abs(reconstructed - predicted[row.outputIndex]))
             }
         }
-        val pooled=mutableListOf<DoubleArray>()
-        for((_,candidate) in candidates.sortedBy{it.first}) {
-            val vector=candidate.copyOf()
-            repeat(2) { for(v in pooled) axpy(vector,-dot(v,vector),v) }
-            val length=norm(vector)
-            if(length>1e-8) pooled += scale(vector,1.0/length)
+        assertTrue("Sparse row / forward operator parity error=$maximumRowError",
+            maximumRowError < 5e-11)
+
+        val tileSize = PRECONDITIONER_TILE_SIZE
+        require(HR_W % tileSize == 0 && HR_H % tileSize == 0)
+        val tilesX = HR_W / tileSize
+        val tilesY = HR_H / tileSize
+        val tileCount = tilesX * tilesY
+        val tileElements = tileSize * tileSize
+        val tileMatrices = Array(tileCount) { DoubleArray(tileElements * tileElements) }
+
+        for (frameRows in rowsByFrame) {
+            for (row in frameRows) {
+                for (i in row.indices.indices) {
+                    val columnI = row.indices[i]
+                    val yI = columnI / HR_W
+                    val xI = columnI % HR_W
+                    val tileI = (yI / tileSize) * tilesX + xI / tileSize
+                    val localI = (yI % tileSize) * tileSize + xI % tileSize
+                    val rowOffset = localI * tileElements
+                    val weightI = row.weights[i]
+                    val matrix = tileMatrices[tileI]
+
+                    for (j in row.indices.indices) {
+                        val columnJ = row.indices[j]
+                        val yJ = columnJ / HR_W
+                        val xJ = columnJ % HR_W
+                        val tileJ = (yJ / tileSize) * tilesX + xJ / tileSize
+                        if (tileJ != tileI) continue
+                        val localJ = (yJ % tileSize) * tileSize + xJ % tileSize
+                        matrix[rowOffset + localJ] += weightI * row.weights[j]
+                    }
+                }
+            }
         }
-        require(pooled.size>=K+1) { "Only "+pooled.size+" independent Lanczos candidates; need "+(K+1) }
-        val hp=pooled.map{model.normal(it)}
-        val projected=Array(pooled.size){r->DoubleArray(pooled.size){c->0.5*(dot(pooled[r],hp[c])+dot(pooled[c],hp[r]))}}
-        val eig=symmetricEigen(projected)
-        val values=DoubleArray(K+1){eig.values[it]}
-        val vectors=Array(K){mode->
-            val vector=DoubleArray(N)
-            for(i in pooled.indices) axpy(vector,eig.vectors[i][mode],pooled[i])
-            scale(vector,1.0/norm(vector))
+
+        val shift = max(1e-12, lambdaMaxEstimate * PRECONDITIONER_SHIFT_FACTOR)
+        val lowerFactors = Array(tileCount) { tileIndex ->
+            val matrix = tileMatrices[tileIndex]
+            val lower = DoubleArray(tileElements * tileElements)
+            for (i in 0 until tileElements) {
+                matrix[i * tileElements + i] += shift
+                for (j in 0..i) {
+                    var value = matrix[i * tileElements + j]
+                    for (k in 0 until j) {
+                        value -= lower[i * tileElements + k] * lower[j * tileElements + k]
+                    }
+                    if (i == j) {
+                        check(value.isFinite() && value > 0.0) {
+                            "Block-Jacobi Cholesky failed at tile=$tileIndex, pivot=$i, value=$value"
+                        }
+                        lower[i * tileElements + i] = sqrt(value)
+                    } else {
+                        lower[i * tileElements + j] = value / lower[j * tileElements + j]
+                    }
+                }
+            }
+            lower
         }
-        val residuals=DoubleArray(K+1){mode->
-            val vector=DoubleArray(N)
-            for(i in pooled.indices) axpy(vector,eig.vectors[i][mode],pooled[i])
-            val unit=scale(vector,1.0/norm(vector))
-            val hv=model.normal(unit)
-            norm(DoubleArray(N){hv[it]-values[mode]*unit[it]})
-        }
-        val relativeResiduals=DoubleArray(K+1){mode->
-            val vector=DoubleArray(N)
-            for(i in pooled.indices) axpy(vector,eig.vectors[i][mode],pooled[i])
-            val unit=scale(vector,1.0/norm(vector))
-            val hv=model.normal(unit)
-            residuals[mode]/max(1e-30,max(norm(hv),abs(values[mode])))
-        }
-        return Weak(values,residuals,relativeResiduals,vectors,values[K-1]-values[K-2],values[K]-values[K-1],pooled.size)
+        return BlockTilePreconditioner(HR_W, HR_H, tileSize, lowerFactors, shift) to maximumRowError
     }
+
+    private fun orthonormalizeVector(
+        raw: DoubleArray,
+        against: List<EigenBasisVector>
+    ): DoubleArray? {
+        val vector = raw.copyOf()
+        val originalNorm = norm(vector)
+        if (!originalNorm.isFinite() || originalNorm <= 1e-30) return null
+        repeat(2) {
+            for (basis in against) axpy(vector, -dot(basis.vector, vector), basis.vector)
+        }
+        val length = norm(vector)
+        if (!length.isFinite() || length <= max(1e-14, originalNorm * 1e-10)) return null
+        for (i in vector.indices) vector[i] /= length
+        return vector
+    }
+
+    private fun orthonormalizePair(
+        rawVector: DoubleArray,
+        rawNormal: DoubleArray,
+        against: List<EigenBasisVector>
+    ): EigenBasisVector? {
+        val vector = rawVector.copyOf()
+        val normal = rawNormal.copyOf()
+        val originalNorm = norm(vector)
+        if (!originalNorm.isFinite() || originalNorm <= 1e-30) return null
+        repeat(2) {
+            for (basis in against) {
+                val coefficient = dot(basis.vector, vector)
+                axpy(vector, -coefficient, basis.vector)
+                axpy(normal, -coefficient, basis.normal)
+            }
+        }
+        val length = norm(vector)
+        if (!length.isFinite() || length <= max(1e-14, originalNorm * 1e-10)) return null
+        for (i in vector.indices) {
+            vector[i] /= length
+            normal[i] /= length
+        }
+        return EigenBasisVector(vector, normal)
+    }
+
+    private fun rayleighRitz(
+        searchBasis: List<EigenBasisVector>,
+        requestedCount: Int
+    ): RitzBlock {
+        require(searchBasis.size >= requestedCount)
+        val dimension = searchBasis.size
+        val projected = Array(dimension) { row ->
+            DoubleArray(dimension) { column ->
+                0.5 * (
+                    dot(searchBasis[row].vector, searchBasis[column].normal) +
+                        dot(searchBasis[column].vector, searchBasis[row].normal)
+                    )
+            }
+        }
+        val eigen = symmetricEigen(projected)
+        val resultBasis = ArrayList<EigenBasisVector>(requestedCount)
+        val values = DoubleArray(requestedCount)
+        for (column in 0 until requestedCount) {
+            val vector = DoubleArray(N)
+            val normal = DoubleArray(N)
+            for (row in searchBasis.indices) {
+                val coefficient = eigen.vectors[row][column]
+                axpy(vector, coefficient, searchBasis[row].vector)
+                axpy(normal, coefficient, searchBasis[row].normal)
+            }
+            val length = norm(vector)
+            check(length.isFinite() && length > 1e-20)
+            for (i in vector.indices) {
+                vector[i] /= length
+                normal[i] /= length
+            }
+            values[column] = eigen.values[column]
+            resultBasis += EigenBasisVector(vector, normal)
+        }
+        return RitzBlock(values, resultBasis, eigen.vectors)
+    }
+
+    private fun eigenResidual(basis: EigenBasisVector, value: Double): Double {
+        return norm(DoubleArray(N) { i -> basis.normal[i] - value * basis.vector[i] })
+    }
+
+    /** Block locally-optimal preconditioned conjugate-gradient eigensolver (LOBPCG). */
+    private fun blockLobpcgWeakSubspace(
+        model: SystemModel,
+        fields: List<MotionSetup>,
+        lambdaMaxEstimate: Double
+    ): Weak {
+        val probeRandom = Random(SEED + 7000 + model.mode.ordinal)
+        val probe = DoubleArray(N) { probeRandom.nextDouble(-1.0, 1.0) }
+        val (preconditioner, rowParityError) =
+            buildBlockPreconditioner(model, fields, lambdaMaxEstimate, probe)
+
+        val random = Random(SEED + 4000 + model.mode.ordinal)
+        val initialVectors = ArrayList<DoubleArray>(EIGEN_BLOCK_SIZE)
+        while (initialVectors.size < EIGEN_BLOCK_SIZE) {
+            val raw = DoubleArray(N) { random.nextDouble(-1.0, 1.0) }
+            val normalized = orthonormalizeVector(
+                raw,
+                initialVectors.map { EigenBasisVector(it, DoubleArray(N)) }
+            )
+            if (normalized != null) initialVectors += normalized
+        }
+
+        var current = rayleighRitz(
+            initialVectors.map { EigenBasisVector(it, model.normal(it)) },
+            EIGEN_BLOCK_SIZE
+        )
+        var previousDirections = emptyList<EigenBasisVector>()
+        var iterations = 0
+        var termination = "MAX_ITERATIONS"
+
+        fun targetPairsConverged(block: RitzBlock): Boolean {
+            for (index in 0..K) {
+                val residual = eigenResidual(block.basis[index], block.values[index])
+                val target = max(
+                    EIGEN_ABSOLUTE_RESIDUAL_TOLERANCE,
+                    EIGEN_RELATIVE_RESIDUAL_TOLERANCE * abs(block.values[index])
+                )
+                if (!residual.isFinite() || residual > target) return false
+            }
+            return true
+        }
+
+        for (iteration in 1..EIGEN_MAX_ITERATIONS) {
+            if (targetPairsConverged(current)) {
+                termination = "CONVERGED_K_PLUS_ONE"
+                iterations = iteration - 1
+                break
+            }
+
+            val correctionDirections = ArrayList<EigenBasisVector>(EIGEN_BLOCK_SIZE)
+            val againstCorrections = current.basis + previousDirections
+            for (column in current.basis.indices) {
+                val residual = DoubleArray(N) {
+                    current.basis[column].normal[it] -
+                        current.values[column] * current.basis[column].vector[it]
+                }
+                val preconditioned = preconditioner.apply(residual)
+                val normalized = orthonormalizeVector(preconditioned, againstCorrections + correctionDirections)
+                    ?: continue
+                correctionDirections += EigenBasisVector(normalized, model.normal(normalized))
+            }
+
+            if (correctionDirections.isEmpty()) {
+                termination = "PRECONDITIONED_RESIDUAL_BREAKDOWN"
+                iterations = iteration - 1
+                break
+            }
+
+            val searchBasis = current.basis + correctionDirections + previousDirections
+            val next = rayleighRitz(searchBasis, EIGEN_BLOCK_SIZE)
+
+            val nextDirections = ArrayList<EigenBasisVector>(EIGEN_BLOCK_SIZE)
+            for (column in 0 until EIGEN_BLOCK_SIZE) {
+                val vector = DoubleArray(N)
+                val normal = DoubleArray(N)
+                val correctionStart = current.basis.size
+                for (i in correctionDirections.indices) {
+                    val coefficient = next.coefficients[correctionStart + i][column]
+                    axpy(vector, coefficient, correctionDirections[i].vector)
+                    axpy(normal, coefficient, correctionDirections[i].normal)
+                }
+                val previousStart = correctionStart + correctionDirections.size
+                for (i in previousDirections.indices) {
+                    val coefficient = next.coefficients[previousStart + i][column]
+                    axpy(vector, coefficient, previousDirections[i].vector)
+                    axpy(normal, coefficient, previousDirections[i].normal)
+                }
+                val normalized = orthonormalizePair(vector, normal, next.basis + nextDirections)
+                    ?: continue
+                nextDirections += normalized
+            }
+
+            current = next
+            previousDirections = nextDirections
+            iterations = iteration
+        }
+
+        if (targetPairsConverged(current)) termination = "CONVERGED_K_PLUS_ONE"
+        val values = DoubleArray(K + 1) { current.values[it] }
+        val residuals = DoubleArray(K + 1) { eigenResidual(current.basis[it], values[it]) }
+        val relativeResiduals = DoubleArray(K + 1) {
+            residuals[it] / max(1e-30, abs(values[it]))
+        }
+        val operatorScaledResiduals = DoubleArray(K + 1) {
+            residuals[it] / max(1e-30, lambdaMaxEstimate)
+        }
+        val vectors = Array(K) { current.basis[it].vector }
+        val converged = (0..K).all { index ->
+            residuals[index] <= max(
+                EIGEN_ABSOLUTE_RESIDUAL_TOLERANCE,
+                EIGEN_RELATIVE_RESIDUAL_TOLERANCE * abs(values[index])
+            )
+        }
+        return Weak(
+            values = values,
+            residuals = residuals,
+            relativeResiduals = relativeResiduals,
+            operatorScaledResiduals = operatorScaledResiduals,
+            vectors = vectors,
+            lowerGap = values[K - 1] - values[K - 2],
+            upperGap = values[K] - values[K - 1],
+            iterations = iterations,
+            termination = termination,
+            converged = converged,
+            preconditionerShift = preconditioner.shift,
+            blockSize = EIGEN_BLOCK_SIZE,
+            tileSize = PRECONDITIONER_TILE_SIZE,
+            rowParityMaximumError = rowParityError
+        )
+    }
+
+    private data class Node(val value: Double,val weight: Double,val residual: Double)
 
     private data class Node(val value: Double,val weight: Double,val residual: Double)
     private fun nodes(run: Lanczos, normSquared: Double): List<Node> {
