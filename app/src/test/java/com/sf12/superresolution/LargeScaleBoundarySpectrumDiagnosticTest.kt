@@ -925,17 +925,50 @@ private data class ModularPrimeRank(
             val restartedRight = retained.map { it.rightVector.copyOf() }.toMutableList()
             var appended = 0
             for (pair in retained) {
+                val sigma = pair.check.singularValueRitz
                 val rLeft = sparseMeasurementApply(rows, pair.rightVector)
-                axpy(rLeft, -pair.check.singularValueRitz, pair.leftVector)
+                axpy(rLeft, -sigma, pair.leftVector)
                 maximumLeakage = max(maximumLeakage, reorthogonalize(rLeft, restartedLeft))
                 val rRight = sparseMeasurementAdjoint(rows, pair.leftVector, columnCount)
-                axpy(rRight, -pair.check.singularValueRitz, pair.rightVector)
+                axpy(rRight, -sigma, pair.rightVector)
                 maximumLeakage = max(maximumLeakage, reorthogonalize(rRight, restartedRight))
                 val nl = norm(rLeft)
                 val nr = norm(rRight)
-                if (nl > 1e-12 && nr > 1e-12 && nl.isFinite() && nr.isFinite()) {
-                    restartedLeft += scale(rLeft, 1.0 / nl)
-                    restartedRight += scale(rRight, 1.0 / nr)
+
+                // A projected left Ritz vector is C*v/sigma, so the left residual
+                // can be zero by construction. Expand from whichever side has a
+                // usable residual, then create its paired vector with A or A^T.
+                var leftCorrection: DoubleArray? = null
+                var rightCorrection: DoubleArray? = null
+                if (nr >= nl && nr > 1e-12 && nr.isFinite()) {
+                    val candidateRight = scale(rRight, 1.0 / nr)
+                    val candidateLeft = sparseMeasurementApply(rows, candidateRight)
+                    maximumLeakage = max(
+                        maximumLeakage, reorthogonalize(candidateLeft, restartedLeft)
+                    )
+                    val candidateLeftNorm = norm(candidateLeft)
+                    if (candidateLeftNorm > 1e-12 && candidateLeftNorm.isFinite()) {
+                        rightCorrection = candidateRight
+                        leftCorrection = scale(candidateLeft, 1.0 / candidateLeftNorm)
+                    }
+                }
+                if (leftCorrection == null &&
+                    nl > 1e-12 && nl.isFinite()
+                ) {
+                    val candidateLeft = scale(rLeft, 1.0 / nl)
+                    val candidateRight = sparseMeasurementAdjoint(rows, candidateLeft, columnCount)
+                    maximumLeakage = max(
+                        maximumLeakage, reorthogonalize(candidateRight, restartedRight)
+                    )
+                    val candidateRightNorm = norm(candidateRight)
+                    if (candidateRightNorm > 1e-12 && candidateRightNorm.isFinite()) {
+                        leftCorrection = candidateLeft
+                        rightCorrection = scale(candidateRight, 1.0 / candidateRightNorm)
+                    }
+                }
+                if (leftCorrection != null && rightCorrection != null) {
+                    restartedLeft += leftCorrection
+                    restartedRight += rightCorrection
                     appended++
                 }
             }
@@ -2969,6 +3002,8 @@ private fun jcombined54(d: Combined54Check): String {
                 cThickRestartedGolubKahan.rowSpacePreservedByConstruction)
         assertTrue("C thick-restarted bases must remain orthogonal",
             cThickRestartedGolubKahan.maximumBasisOrthogonalityLeakage < 1e-8)
+        assertTrue("C thick-restarted method must complete at least one restart",
+            cThickRestartedGolubKahan.actualRestarts >= 1)
         assertTrue("C thick-restarted history must contain multiple projections",
             cThickRestartedGolubKahan.iterations.size >= 2)
         assertEquals("C thick-restarted diagnostic reports eight weakest pairs", 8,
