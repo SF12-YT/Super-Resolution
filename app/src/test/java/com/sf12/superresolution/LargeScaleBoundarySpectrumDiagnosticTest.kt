@@ -708,26 +708,33 @@ class LargeScaleBoundarySpectrumDiagnosticTest {
     private fun blockLobpcgWeakSubspace(
         model: SystemModel,
         fields: List<MotionSetup>,
-        lambdaMaxEstimate: Double
+        lambdaMaxEstimate: Double,
+        lockedVectors: Array<DoubleArray> = emptyArray(),
+        seedSalt: Int = 0
     ): Weak {
-        val probeRandom = Random(SEED + 7000 + model.mode.ordinal)
+        val operator: (DoubleArray) -> DoubleArray = { input ->
+            if (lockedVectors.isEmpty()) model.normal(input)
+            else projectOut(model.normal(projectOut(input, lockedVectors)), lockedVectors)
+        }
+        val lockedBasis = lockedVectors.map { EigenBasisVector(it, operator(it)) }
+        val probeRandom = Random(SEED + 7000 + model.mode.ordinal + seedSalt)
         val probe = DoubleArray(N) { probeRandom.nextDouble(-1.0, 1.0) }
         val (preconditioner, rowParityError) =
             buildBlockPreconditioner(model, fields, lambdaMaxEstimate, probe)
 
-        val random = Random(SEED + 4000 + model.mode.ordinal)
+        val random = Random(SEED + 4000 + model.mode.ordinal + seedSalt)
         val initialVectors = ArrayList<DoubleArray>(EIGEN_BLOCK_SIZE)
         while (initialVectors.size < EIGEN_BLOCK_SIZE) {
             val raw = DoubleArray(N) { random.nextDouble(-1.0, 1.0) }
             val normalized = orthonormalizeVector(
                 raw,
-                initialVectors.map { EigenBasisVector(it, DoubleArray(N)) }
+                lockedBasis + initialVectors.map { EigenBasisVector(it, DoubleArray(N)) }
             )
             if (normalized != null) initialVectors += normalized
         }
 
         var current = rayleighRitz(
-            initialVectors.map { EigenBasisVector(it, model.normal(it)) },
+            initialVectors.map { EigenBasisVector(it, operator(it)) },
             EIGEN_BLOCK_SIZE
         )
         var previousDirections = emptyList<EigenBasisVector>()
@@ -761,7 +768,7 @@ class LargeScaleBoundarySpectrumDiagnosticTest {
             }
 
             val correctionDirections = ArrayList<EigenBasisVector>(EIGEN_BLOCK_SIZE)
-            val againstCorrections = current.basis + previousDirections
+            val againstCorrections = lockedBasis + current.basis + previousDirections
             for (column in current.basis.indices) {
                 val residual = DoubleArray(N) {
                     current.basis[column].normal[it] -
@@ -770,7 +777,7 @@ class LargeScaleBoundarySpectrumDiagnosticTest {
                 val preconditioned = preconditioner.apply(residual)
                 val normalized = orthonormalizeVector(preconditioned, againstCorrections + correctionDirections)
                     ?: continue
-                correctionDirections += EigenBasisVector(normalized, model.normal(normalized))
+                correctionDirections += EigenBasisVector(normalized, operator(normalized))
             }
 
             if (correctionDirections.isEmpty()) {
@@ -798,7 +805,7 @@ class LargeScaleBoundarySpectrumDiagnosticTest {
                     axpy(vector, coefficient, previousDirections[i].vector)
                     axpy(normal, coefficient, previousDirections[i].normal)
                 }
-                val normalized = orthonormalizePair(vector, normal, next.basis + nextDirections)
+                val normalized = orthonormalizePair(vector, normal, lockedBasis + next.basis + nextDirections)
                     ?: continue
                 nextDirections += normalized
             }
