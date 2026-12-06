@@ -4943,6 +4943,15 @@ private fun jcombined54(d: Combined54Check): String {
                     (step.acceptedRightCorrectionRetainedComplementFraction?.let { jnum(it) } ?: "null") + "," +
                 "\"maximumRelativeChangeFromPreviousRestart\":" +
                 (step.maximumRelativeChangeFromPreviousRestart?.let { jnum(it) } ?: "null") +
+                ",\"ritzContinuity\":" +
+                (step.ritzContinuityAudit?.let { audit ->
+                    fun sideJson(side: RitzContinuitySideAudit): String {
+                        val indices = side.bestMatchPreviousIndices.joinToString(prefix = "[", postfix = "]")
+                        val reason = side.unavailableReason?.let { jstr(it) } ?: "null"
+                        return """{"available":${side.available},"unavailableReason":$reason,"bestMatchPreviousIndices":$indices,"bestMatchAbsoluteOverlaps":${jarr(side.bestMatchAbsoluteOverlaps.asIterable())},"principalAngleCosines":${jarr(side.principalAngleCosines.asIterable())},"principalAnglesRadians":${jarr(side.principalAnglesRadians.asIterable())},"pairSubspaceDelta":${jarr(side.pairSubspaceDelta.asIterable())}}"""
+                    }
+                    """{"previousRestart":${audit.previousRestart},"currentRestart":${audit.currentRestart},"fixedSubspaceDimension":${audit.fixedSubspaceDimension},"valueMovementLabel":${jstr(audit.valueMovementLabel)},"left":${sideJson(audit.left)},"right":${sideJson(audit.right)}}"""
+                } ?: "null") +
                 ",\"weakestRitzPairs\":$weakest}"
         }
         exploratoryTelemetryJson =
