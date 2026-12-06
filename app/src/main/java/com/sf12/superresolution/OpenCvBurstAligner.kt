@@ -57,7 +57,8 @@ internal object OpenCvBurstAligner {
         width: Int,
         height: Int,
         sourceWidth: Int,
-        sourceHeight: Int
+        sourceHeight: Int,
+        denseFlow: Boolean = true
     ): Result {
         require(reference.size == width * height && source.size == width * height)
         ensureOpenCv()
@@ -116,14 +117,22 @@ internal object OpenCvBurstAligner {
                 score = runCatching { Video.computeECC(referenceMat, aligned).toFloat() }
                     .getOrDefault(0f).takeIf { it.isFinite() } ?: 0f
 
-                val flow = calculateDenseFlow(referenceMat, aligned, forward, backward)
-                val grid = buildResidualGrid(
-                    referenceBytes, aligned, flow.first, flow.second,
-                    matrix, width, height
-                )
-                flowX = grid.first
-                flowY = grid.second
-                confidence = grid.third
+                if (denseFlow) {
+                    val flow = calculateDenseFlow(referenceMat, aligned, forward, backward)
+                    val grid = buildResidualGrid(
+                        referenceBytes, aligned, flow.first, flow.second,
+                        matrix, width, height
+                    )
+                    flowX = grid.first
+                    flowY = grid.second
+                    confidence = grid.third
+                } else {
+                    val columns = max(2, min(FLOW_GRID_MAX_COLUMNS, (width - 1) / FLOW_GRID_STEP + 1))
+                    val rows = max(2, min(FLOW_GRID_MAX_ROWS, (height - 1) / FLOW_GRID_STEP + 1))
+                    flowX = FloatArray(columns * rows)
+                    flowY = FloatArray(columns * rows)
+                    confidence = FloatArray(columns * rows) { 1f }
+                }
             } finally {
                 warp.release()
                 aligned.release()
@@ -131,8 +140,8 @@ internal object OpenCvBurstAligner {
                 backward.release()
             }
 
-            val columns = max(2, min(40, (width - 1) / FLOW_GRID_STEP + 1))
-            val rows = max(2, min(30, (height - 1) / FLOW_GRID_STEP + 1))
+            val columns = max(2, min(FLOW_GRID_MAX_COLUMNS, (width - 1) / FLOW_GRID_STEP + 1))
+            val rows = max(2, min(FLOW_GRID_MAX_ROWS, (height - 1) / FLOW_GRID_STEP + 1))
             val spacingX = (width - 1f) / (columns - 1)
             val spacingY = (height - 1f) / (rows - 1)
             val field = SrMotionField(
@@ -176,7 +185,7 @@ internal object OpenCvBurstAligner {
     }
 
     private fun estimateFeatureTransform(reference: Mat, source: Mat): FeatureSeed? {
-        val orb = ORB.create(1100)
+        val orb = ORB.create(1800)
         val keypointsReference = MatOfKeyPoint()
         val keypointsSource = MatOfKeyPoint()
         val descriptorsReference = Mat()
@@ -216,7 +225,7 @@ internal object OpenCvBurstAligner {
             to.fromList(toPoints)
 
             estimated = Calib3d.estimateAffinePartial2D(
-                from, to, inlierMask, Calib3d.RANSAC, 3.0, 1200, 0.99, 10
+                from, to, inlierMask, Calib3d.RANSAC, 1.75, 2000, 0.995, 12
             )
             if (estimated.empty()) return null
 
@@ -321,7 +330,7 @@ internal object OpenCvBurstAligner {
         val width = reference.cols()
         val height = reference.rows()
         val zero = FloatArray(width * height * 2)
-        val engine = DISOpticalFlow.create(DISOpticalFlow.PRESET_FAST)
+        val engine = DISOpticalFlow.create(DISOpticalFlow.PRESET_MEDIUM)
         return try {
             engine.setUseMeanNormalization(true)
             engine.setUseSpatialPropagation(true)
@@ -349,8 +358,8 @@ internal object OpenCvBurstAligner {
         width: Int,
         height: Int
     ): Triple<FloatArray, FloatArray, FloatArray> {
-        val columns = max(2, min(40, (width - 1) / FLOW_GRID_STEP + 1))
-        val rows = max(2, min(30, (height - 1) / FLOW_GRID_STEP + 1))
+        val columns = max(2, min(FLOW_GRID_MAX_COLUMNS, (width - 1) / FLOW_GRID_STEP + 1))
+        val rows = max(2, min(FLOW_GRID_MAX_ROWS, (height - 1) / FLOW_GRID_STEP + 1))
         val dx = FloatArray(columns * rows)
         val dy = FloatArray(columns * rows)
         val confidence = FloatArray(columns * rows)
@@ -361,11 +370,12 @@ internal object OpenCvBurstAligner {
             for (gx in 0 until columns) {
                 val x = gx * (width - 1f) / (columns - 1)
                 val index = gy * columns + gx
-                val pixel = y.roundToInt().coerceIn(0, height - 1) * width +
-                    x.roundToInt().coerceIn(0, width - 1)
-                val offset = pixel * 2
-                val fx = forward[offset]
-                val fy = forward[offset + 1]
+                // Sample the dense flow continuously at each motion-grid node.
+                // Rounding here quantised sub-pixel motion before it reached the
+                // full-resolution sampler and could leave visible double edges.
+                val sampledForward = sampleFlow(forward, width, height, x, y)
+                val fx = sampledForward.first
+                val fy = sampledForward.second
                 dx[index] = fx
                 dy[index] = fy
 
@@ -382,7 +392,7 @@ internal object OpenCvBurstAligner {
                 val reverse = sampleFlow(backward, width, height, qx, qy)
                 val fbError = hypot(fx + reverse.first, fy + reverse.second)
                 val warpedLuma = sampleByte(alignedBytes, width, height, qx, qy)
-                val referenceLuma = referenceBytes[pixel].toInt() and 255
+                val referenceLuma = sampleByte(referenceBytes, width, height, x, y)
                 val photometricError = abs(warpedLuma - referenceLuma)
                 val fbConfidence = exp(-0.5f * (fbError / 1.5f) * (fbError / 1.5f))
                 val photoConfidence = exp(-0.5f * (photometricError / 26f) * (photometricError / 26f))
@@ -444,5 +454,9 @@ internal object OpenCvBurstAligner {
             abs(matrix[5]) <= height * 0.35f
     }
 
-    private const val FLOW_GRID_STEP = 12
+    private const val FLOW_GRID_STEP = 4
+    // The 2× alignment-preview experiment needs twice the local sampling density.
+    // At the original 512 px preview size these limits retain the existing 128 × 96 grid.
+    private const val FLOW_GRID_MAX_COLUMNS = 256
+    private const val FLOW_GRID_MAX_ROWS = 192
 }

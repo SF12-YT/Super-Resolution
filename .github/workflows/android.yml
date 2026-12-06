@@ -1,7 +1,7 @@
 name: Android CI
 on:
   push:
-    branches: [ "main" ]
+    branches: [ "main", "diagnostics/sr-quality-isolation" ]
   pull_request:
     branches: [ "main" ]
   workflow_dispatch:
@@ -29,7 +29,14 @@ jobs:
         with:
           gradle-version: "8.9"
       - name: Build debug APK
-        run: gradle --no-daemon :app:assembleDebug
+        run: gradle --no-daemon :app:testDebugUnitTest :app:assembleDebug
+      - name: Upload A/B/C 3072-variable diagnostic report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sr-abc-3072-diagnostic
+          path: app/build/reports/sr-abc-3072.json
+          if-no-files-found: ignore
       - name: Upload Super Resolution debug APK
         uses: actions/upload-artifact@v4
         with:
