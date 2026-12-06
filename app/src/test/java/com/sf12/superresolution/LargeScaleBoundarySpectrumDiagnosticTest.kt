@@ -1468,6 +1468,35 @@ private data class ModularPrimeRank(
         )
     }
 
+    private fun diagnosticReportFile(): File {
+        val workspace = System.getenv("GITHUB_WORKSPACE")
+        return if (!workspace.isNullOrBlank()) File(workspace, "app/build/reports/sr-abc-3072.json")
+            else File("build/reports/sr-abc-3072.json")
+    }
+
+    private fun jsonDiagnosticString(value: String): String =
+        "\"" + value.replace("\\", "\\\\").replace("\"", "\\\"")
+            .replace("\n", "\\n").replace("\r", "\\r") + "\""
+
+    private fun jsonDiagnosticDouble(value: Double?): String = value?.let {
+        if (it.isFinite()) java.lang.Double.toString(it) else jsonDiagnosticString(it.toString())
+    } ?: "null"
+
+    private fun writeInterRestartInvariantFailureReport(
+        audits: List<Pair<String, ScalarAudit>>, failureMessage: String
+    ) {
+        val invariants = audits.joinToString(prefix = "[", postfix = "]") { (name, audit) ->
+            val normA = audit.normA
+            val normB = audit.normB
+            """{"name":${jsonDiagnosticString(name)},"value":${jsonDiagnosticDouble(audit.value)},"valid":${audit.valid},"passed":${audit.passed?.toString() ?: "null"},"normA":${jsonDiagnosticDouble(normA)},"normAFinite":${normA?.isFinite()?.toString() ?: "null"},"normABelowFloor":${normA?.let { it.isFinite() && it <= INTER_RESTART_VECTOR_NORM_FLOOR }?.toString() ?: "null"},"normB":${jsonDiagnosticDouble(normB)},"normBFinite":${normB?.isFinite()?.toString() ?: "null"},"normBBelowFloor":${normB?.let { it.isFinite() && it <= INTER_RESTART_VECTOR_NORM_FLOOR }?.toString() ?: "null"}}"""
+        }
+        val report = diagnosticReportFile()
+        report.parentFile?.mkdirs()
+        val json = """{"schema":"sr-abc-3072-inter-restart-failure-v1","status":"FAILED","stage":"inter_restart_orthogonality_invariant","failureMessage":${jsonDiagnosticString(failureMessage)},"invariants":$invariants}"""
+        report.writeText(json, Charsets.UTF_8)
+        println("SR_ABC_3072_FAILURE_REPORT_PATH=${report.absolutePath}")
+    }
+
     /**
      * Compatible-left-start thick restart on A_C/A_C^T. u0=A_C z lies in range(A_C);
      * v1=A_C^T u0 lies in range(A_C^T). Later vectors are operator residuals or
@@ -1684,10 +1713,19 @@ private data class ModularPrimeRank(
             )
             val failedInvariants = invariantAudits.filter { (_, audit) -> audit.valid && audit.passed != true }
             check(failedInvariants.isEmpty()) {
-                "Inter-restart orthogonality invariant failure; " +
+                val failureMessage = "Inter-restart orthogonality invariant failure; " +
                     invariantAudits.joinToString("; ") { (name, audit) ->
                         scalarAuditDiagnostic(name, audit)
                     }
+                try {
+                    writeInterRestartInvariantFailureReport(invariantAudits, failureMessage)
+                } catch (reportFailure: Exception) {
+                    System.err.println(
+                        "Failed to persist inter-restart failure diagnostics: " +
+                            "${reportFailure.javaClass.simpleName}: ${reportFailure.message}"
+                    )
+                }
+                failureMessage
             }
             history += ThickRestartIteration(restart, rightBasis.size, weakest, appended, expansionTrace, tracking, frozenAudit, basisCheckpointAudits, overlapAudit, relativeChange)
             previousRawWeakestLeftResidual = currentRawWeakestLeftResidual.copyOf()
@@ -4344,9 +4382,7 @@ private fun jcombined54(d: Combined54Check): String {
             "\"cg\":{\"maxIterations\":$CG_LIMIT,\"relativeGradientTolerance\":$CG_REL,\"absoluteGradientTolerance\":$CG_ABS}},"+
             "\"systems\":$systemJson,\"cDeflatedNullspace\":${jdeflated(cDeflated)},\"cGolubKahan\":${jgolubKahan(cGolubKahan)},\"cThickRestartedGolubKahan\":${jthickRestartedGolubKahan(cThickRestartedGolubKahan)},\"principalAnglesStatus\":${jstr(anglesStatus)},\"principalAngles\":${jangles(angles)},\"principalAnglesWithheldComparisons\":${withheldAngleComparisons.joinToString(prefix="[",postfix="]"){jstr(it)}},"+
             "\"rankWarning\":\"SLQ counts remain separate broad-spectrum stochastic estimates, not tolerance-based effective ranks. C exact algebraic rank for the assembled binary64-coefficient stencil matrix is certified by a full-rank matched minor over two odd prime fields together with the structural upper bound; this does not imply a well-conditioned inverse. The 256-step fully reorthogonalized Golub-Kahan diagnostic operates directly on A_C, but its weakest projected Ritz pairs must pass two-sided residual checks before they can inform the smallest nonzero singular values. A separate compatible-left-start thick-restarted residual-expansion diagnostic preserves row-space membership by construction and requires both two-sided residual and cross-restart stability gates; it does not infer a smallest-nonzero singular value unless both gates pass. The predeclared K=8 spectral boundary remains unresolved and C principal-angle comparisons are withheld. A/B principal angles remain provisional diagnostics based on residual-separated K-subspaces, not exact subspace certificates. K was fixed before spectral analysis.\"}"
-        val workspace=System.getenv("GITHUB_WORKSPACE")
-        val report=if(!workspace.isNullOrBlank()) File(workspace,"app/build/reports/sr-abc-3072.json")
-            else File("build/reports/sr-abc-3072.json")
+        val report=diagnosticReportFile()
         report.parentFile?.mkdirs()
         report.writeText(json,Charsets.UTF_8)
         println("SR_ABC_3072_REPORT_PATH=${report.absolutePath}")
