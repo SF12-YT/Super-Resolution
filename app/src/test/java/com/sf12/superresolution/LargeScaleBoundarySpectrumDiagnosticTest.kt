@@ -1378,7 +1378,20 @@ private data class ModularPrimeRank(
         val actualLeftVectorsAppended: Int = 0,
         val actualRightVectorsAppended: Int = 0,
         val preparedLeftBasisSize: Int = 0,
-        val preparedRightBasisSize: Int = 0
+        val preparedRightBasisSize: Int = 0,
+        val expansionAttempted: Boolean = false,
+        val candidateAttemptCount: Int = 0,
+        val acceptedCandidateAttemptCount: Int = 0,
+        val rejectedCandidateAttemptCount: Int = 0,
+        val retainedPairsWithoutCandidateAttempt: Int = 0,
+        val expansionOutcome: String = "NOT_RECORDED",
+        val terminationReason: String = "NOT_RECORDED",
+        val previousRightCorrectionRetainedProjectionFraction: Double? = null,
+        val previousRightCorrectionRetainedComplementNorm: Double? = null,
+        val previousRightCorrectionRetainedComplementFraction: Double? = null,
+        val acceptedRightCorrectionRetainedProjectionFraction: Double? = null,
+        val acceptedRightCorrectionRetainedComplementNorm: Double? = null,
+        val acceptedRightCorrectionRetainedComplementFraction: Double? = null
     )
     private data class ThickRestartedGolubKahanDiagnostic(
         val rows: Int, val columns: Int, val startingSeed: Int,
@@ -1966,6 +1979,20 @@ private data class ModularPrimeRank(
             )
             val overlapAudit = retainedDiscardedOverlapAudit(retained, discardedRitzVectors, frozenAudit.jointResidualSvdReference, rows.size, columnCount)
             val weakestPair = retained.first()
+            val retainedRightVectors = retained.map { it.rightVector }
+            val previousRightCorrectionRetainedProjectionFraction =
+                subspaceProjectionFraction(previousAcceptedRightCorrection, retainedRightVectors)
+            val previousRightCorrectionNormForProjection =
+                previousAcceptedRightCorrection?.let { stableDiagnosticNorm(it) }
+            val previousRightCorrectionRetainedComplementFraction =
+                previousRightCorrectionRetainedProjectionFraction?.let {
+                    sqrt((1.0 - it * it).coerceAtLeast(0.0))
+                }
+            val previousRightCorrectionRetainedComplementNorm =
+                if (previousRightCorrectionNormForProjection != null &&
+                    previousRightCorrectionRetainedComplementFraction != null)
+                    previousRightCorrectionNormForProjection * previousRightCorrectionRetainedComplementFraction
+                else null
             val currentRawWeakestLeftResidual = sparseMeasurementApply(rows, weakestPair.rightVector)
             axpy(currentRawWeakestLeftResidual, -weakestPair.check.singularValueRitz, weakestPair.leftVector)
             val currentRawWeakestRightResidual = sparseMeasurementAdjoint(rows, weakestPair.leftVector, columnCount)
@@ -1979,7 +2006,16 @@ private data class ModularPrimeRank(
                     restart, rightBasis.size, weakest, 0, emptyList(), finalTracking,
                     frozenAudit, basisCheckpointAudits, overlapAudit, relativeChange,
                     preparedLeftBasisSize = leftBasis.size,
-                    preparedRightBasisSize = rightBasis.size
+                    preparedRightBasisSize = rightBasis.size,
+                    expansionAttempted = false,
+                    expansionOutcome = "NOT_RUN_FINAL_PROJECTION",
+                    terminationReason = "FINAL_PROJECTION_NO_EXPANSION_ATTEMPT",
+                    previousRightCorrectionRetainedProjectionFraction =
+                        previousRightCorrectionRetainedProjectionFraction,
+                    previousRightCorrectionRetainedComplementNorm =
+                        previousRightCorrectionRetainedComplementNorm,
+                    previousRightCorrectionRetainedComplementFraction =
+                        previousRightCorrectionRetainedComplementFraction
                 )
                 break
             }
@@ -2346,6 +2382,19 @@ private data class ModularPrimeRank(
                     nr, rightInnovationFraction, attempts
                 )
             }
+            val candidateAttemptCount = expansionTrace.sumOf { it.attempts.size }
+            val acceptedCandidateAttemptCount =
+                expansionTrace.sumOf { trace -> trace.attempts.count { it.accepted } }
+            val rejectedCandidateAttemptCount = candidateAttemptCount - acceptedCandidateAttemptCount
+            val retainedPairsWithoutCandidateAttempt = expansionTrace.count { it.attempts.isEmpty() }
+            val expansionOutcome = when {
+                appended > 0 -> "ACCEPTED_PAIRED_EXPANSION"
+                candidateAttemptCount == 0 -> "NO_VALID_SOURCE_RESIDUAL_CANDIDATES"
+                acceptedCandidateAttemptCount == 0 -> "ALL_PAIRED_IMAGE_ATTEMPTS_REJECTED"
+                else -> "ACCEPTED_ATTEMPT_WITHOUT_PAIRED_APPEND"
+            }
+            val terminationReason = if (appended == 0)
+                "ZERO_ACCEPTED_EXPANSION_PAIRS" else "CONTINUE_AFTER_ACCEPTED_EXPANSION"
             if (appended > 0) {
                 basisCheckpointAudits += basisCheckpointAudit(
                     "NEXT_RESTART_SUBSPACE_RECONSTRUCTION",
@@ -2482,13 +2531,45 @@ private data class ModularPrimeRank(
                 }
                 exploratoryInvariantFailures += failureMessage
             }
+            val acceptedRightCorrectionRetainedProjectionFraction =
+                subspaceProjectionFraction(weakestRightCorrection, retainedRightVectors)
+            val acceptedRightCorrectionNormForProjection =
+                weakestRightCorrection?.let { stableDiagnosticNorm(it) }
+            val acceptedRightCorrectionRetainedComplementFraction =
+                acceptedRightCorrectionRetainedProjectionFraction?.let {
+                    sqrt((1.0 - it * it).coerceAtLeast(0.0))
+                }
+            val acceptedRightCorrectionRetainedComplementNorm =
+                if (acceptedRightCorrectionNormForProjection != null &&
+                    acceptedRightCorrectionRetainedComplementFraction != null)
+                    acceptedRightCorrectionNormForProjection * acceptedRightCorrectionRetainedComplementFraction
+                else null
             history += ThickRestartIteration(
                 restart, rightBasis.size, weakest, appended, expansionTrace, tracking,
                 frozenAudit, basisCheckpointAudits, overlapAudit, relativeChange,
                 actualLeftVectorsAppended = restartedLeft.size - retained.size,
                 actualRightVectorsAppended = restartedRight.size - retained.size,
                 preparedLeftBasisSize = restartedLeft.size,
-                preparedRightBasisSize = restartedRight.size
+                preparedRightBasisSize = restartedRight.size,
+                expansionAttempted = true,
+                candidateAttemptCount = candidateAttemptCount,
+                acceptedCandidateAttemptCount = acceptedCandidateAttemptCount,
+                rejectedCandidateAttemptCount = rejectedCandidateAttemptCount,
+                retainedPairsWithoutCandidateAttempt = retainedPairsWithoutCandidateAttempt,
+                expansionOutcome = expansionOutcome,
+                terminationReason = terminationReason,
+                previousRightCorrectionRetainedProjectionFraction =
+                    previousRightCorrectionRetainedProjectionFraction,
+                previousRightCorrectionRetainedComplementNorm =
+                    previousRightCorrectionRetainedComplementNorm,
+                previousRightCorrectionRetainedComplementFraction =
+                    previousRightCorrectionRetainedComplementFraction,
+                acceptedRightCorrectionRetainedProjectionFraction =
+                    acceptedRightCorrectionRetainedProjectionFraction,
+                acceptedRightCorrectionRetainedComplementNorm =
+                    acceptedRightCorrectionRetainedComplementNorm,
+                acceptedRightCorrectionRetainedComplementFraction =
+                    acceptedRightCorrectionRetainedComplementFraction
             )
             previousRawWeakestLeftResidual = currentRawWeakestLeftResidual.copyOf()
             previousAcceptedLeftCorrection = weakestLeftCorrection?.copyOf()
@@ -4425,7 +4506,13 @@ private fun jgolubKahan(d: GolubKahanDiagnostic): String {
             val rightInnovation = t.rightResidualInnovationNorm?.let { jnum(it) } ?: "null"
             val rightAppended = t.appendedRightCorrectionNorm?.let { jnum(it) } ?: "null"
             val rightSource = t.rightCorrectionSourceSide?.let { jstr(it) } ?: "null"
-            """{"restart":${step.restart},"projectedDimension":${step.projectedDimension},"appendedCorrectionPairs":${step.appendedCorrectionPairs},"maximumRelativeChangeFromPreviousRestart":$change,"interRestartTracking":{"crossSubspaceCosine":${scalarAuditJson(t.crossSubspaceCosine)},"previousLeftCorrectionResidualDot":${scalarAuditJson(t.previousLeftCorrectionResidualDot)},"previousLeftCorrectionResidualCosine":${scalarAuditJson(t.previousLeftCorrectionResidualCosine)},"successiveLeftCorrectionCosine":${scalarAuditJson(t.successiveLeftCorrectionCosine)},"successiveRightCorrectionCosine":${scalarAuditJson(t.successiveRightCorrectionCosine)},"rawRightResidualNorm":$rightRaw,"rightResidualInnovationNorm":$rightInnovation,"appendedRightCorrectionNorm":$rightAppended,"rightCorrectionSourceSide":$rightSource},"basisCheckpointAudits":${jBasisCheckpointAudits(step.basisCheckpointAudits)},"retainedDiscardedOverlapAudit":${jRetainedDiscardedOverlap(step.retainedDiscardedOverlapAudit)},"frozenBasisInnovation":{"basisDefinition":"each residual independently reorthogonalized against immutable copies of the same retained 12 left/right Ritz vectors; no residual correction is appended during this pass","correlationNormFloor":${jnum(frozenAudit.correlationNormFloor)},"maximumFrozenLeftProjectionLeakage":${jnum(frozenAudit.maximumFrozenLeftProjectionLeakage)},"maximumFrozenRightProjectionLeakage":${jnum(frozenAudit.maximumFrozenRightProjectionLeakage)},"columnAlignmentVerified":${frozenAudit.columnAlignmentVerified},"jointResidualSvdReference":{"svdConverged":${joint.svdConverged},"svdSweeps":${joint.svdSweeps},"leadingSingularValue":${jnum(joint.leadingSingularValue)},"secondSingularValue":${joint.secondSingularValue?.let { jnum(it) } ?: "null"},"leadingSingularValueGap":${joint.leadingSingularValueGap?.let { jnum(it) } ?: "null"},"leadingModeExplainedEnergyShare":${jnum(joint.leadingModeExplainedEnergyShare)},"uniquenessTolerance":${jnum(joint.uniquenessTolerance)},"dominantModeUnique":${joint.dominantModeUnique},"leftReference":${jarr(joint.leftReference.asIterable())},"sharedCoefficients":${jarr(joint.sharedCoefficients.asIterable())},"signLockPivotIndex":${joint.signLockPivotIndex},"signLockApplied":${joint.signLockApplied},"reconstructionResidualFrobenius":${jnum(joint.reconstructionResidualFrobenius)},"pairedRightImageNorm":${jnum(joint.pairedRightImageNorm)},"pairedRightGuardNorm":${jnum(joint.pairedRightGuardNorm)},"rightReferenceAboveSignalFloor":${joint.rightReferenceAboveSignalFloor},"pairedRightPhaseAlignment":${joint.pairedRightPhaseAlignment?.let { jnum(it) } ?: "null"},"pairedRightDimensionVerified":${joint.pairedRightDimensionVerified},"pairedRightDegenerateNorm":${joint.pairedRightDegenerateNorm},"pairedRightReference":$pairedRight},"pairs":$frozenPairs,"leftResidualGramMatrix":${jmatrix(frozenAudit.leftResidualGramMatrix)},"leftResidualNormalizedCorrelationMatrix":${jmatrix(frozenAudit.leftResidualCorrelationMatrix)},"leftMaximumAbsoluteOffDiagonalCorrelation":${jnum(frozenAudit.leftMaximumAbsoluteOffDiagonalCorrelation)},"rightResidualGramMatrix":${jmatrix(frozenAudit.rightResidualGramMatrix)},"rightResidualNormalizedCorrelationMatrix":${jmatrix(frozenAudit.rightResidualCorrelationMatrix)},"rightMaximumAbsoluteOffDiagonalCorrelation":${jnum(frozenAudit.rightMaximumAbsoluteOffDiagonalCorrelation)}},"sequentialCorrectionExpansionTrace":$expansionTrace,"smallestRitzPairs":$pairs}"""
+            val previousProjection = step.previousRightCorrectionRetainedProjectionFraction?.let { jnum(it) } ?: "null"
+            val previousComplementNorm = step.previousRightCorrectionRetainedComplementNorm?.let { jnum(it) } ?: "null"
+            val previousComplementFraction = step.previousRightCorrectionRetainedComplementFraction?.let { jnum(it) } ?: "null"
+            val acceptedProjection = step.acceptedRightCorrectionRetainedProjectionFraction?.let { jnum(it) } ?: "null"
+            val acceptedComplementNorm = step.acceptedRightCorrectionRetainedComplementNorm?.let { jnum(it) } ?: "null"
+            val acceptedComplementFraction = step.acceptedRightCorrectionRetainedComplementFraction?.let { jnum(it) } ?: "null"
+            """{"restart":${step.restart},"projectedDimension":${step.projectedDimension},"appendedCorrectionPairs":${step.appendedCorrectionPairs},"maximumRelativeChangeFromPreviousRestart":$change,"expansionAttempted":${step.expansionAttempted},"candidateAttemptCount":${step.candidateAttemptCount},"acceptedCandidateAttemptCount":${step.acceptedCandidateAttemptCount},"rejectedCandidateAttemptCount":${step.rejectedCandidateAttemptCount},"retainedPairsWithoutCandidateAttempt":${step.retainedPairsWithoutCandidateAttempt},"expansionOutcome":${jstr(step.expansionOutcome)},"terminationReason":${jstr(step.terminationReason)},"previousRightCorrectionRetainedProjectionFraction":$previousProjection,"previousRightCorrectionRetainedComplementNorm":$previousComplementNorm,"previousRightCorrectionRetainedComplementFraction":$previousComplementFraction,"acceptedRightCorrectionRetainedProjectionFraction":$acceptedProjection,"acceptedRightCorrectionRetainedComplementNorm":$acceptedComplementNorm,"acceptedRightCorrectionRetainedComplementFraction":$acceptedComplementFraction,"interRestartTracking":{"crossSubspaceCosine":${scalarAuditJson(t.crossSubspaceCosine)},"previousLeftCorrectionResidualDot":${scalarAuditJson(t.previousLeftCorrectionResidualDot)},"previousLeftCorrectionResidualCosine":${scalarAuditJson(t.previousLeftCorrectionResidualCosine)},"successiveLeftCorrectionCosine":${scalarAuditJson(t.successiveLeftCorrectionCosine)},"successiveRightCorrectionCosine":${scalarAuditJson(t.successiveRightCorrectionCosine)},"rawRightResidualNorm":$rightRaw,"rightResidualInnovationNorm":$rightInnovation,"appendedRightCorrectionNorm":$rightAppended,"rightCorrectionSourceSide":$rightSource},"basisCheckpointAudits":${jBasisCheckpointAudits(step.basisCheckpointAudits)},"retainedDiscardedOverlapAudit":${jRetainedDiscardedOverlap(step.retainedDiscardedOverlapAudit)},"frozenBasisInnovation":{"basisDefinition":"each residual independently reorthogonalized against immutable copies of the same retained 12 left/right Ritz vectors; no residual correction is appended during this pass","correlationNormFloor":${jnum(frozenAudit.correlationNormFloor)},"maximumFrozenLeftProjectionLeakage":${jnum(frozenAudit.maximumFrozenLeftProjectionLeakage)},"maximumFrozenRightProjectionLeakage":${jnum(frozenAudit.maximumFrozenRightProjectionLeakage)},"columnAlignmentVerified":${frozenAudit.columnAlignmentVerified},"jointResidualSvdReference":{"svdConverged":${joint.svdConverged},"svdSweeps":${joint.svdSweeps},"leadingSingularValue":${jnum(joint.leadingSingularValue)},"secondSingularValue":${joint.secondSingularValue?.let { jnum(it) } ?: "null"},"leadingSingularValueGap":${joint.leadingSingularValueGap?.let { jnum(it) } ?: "null"},"leadingModeExplainedEnergyShare":${jnum(joint.leadingModeExplainedEnergyShare)},"uniquenessTolerance":${jnum(joint.uniquenessTolerance)},"dominantModeUnique":${joint.dominantModeUnique},"leftReference":${jarr(joint.leftReference.asIterable())},"sharedCoefficients":${jarr(joint.sharedCoefficients.asIterable())},"signLockPivotIndex":${joint.signLockPivotIndex},"signLockApplied":${joint.signLockApplied},"reconstructionResidualFrobenius":${jnum(joint.reconstructionResidualFrobenius)},"pairedRightImageNorm":${jnum(joint.pairedRightImageNorm)},"pairedRightGuardNorm":${jnum(joint.pairedRightGuardNorm)},"rightReferenceAboveSignalFloor":${joint.rightReferenceAboveSignalFloor},"pairedRightPhaseAlignment":${joint.pairedRightPhaseAlignment?.let { jnum(it) } ?: "null"},"pairedRightDimensionVerified":${joint.pairedRightDimensionVerified},"pairedRightDegenerateNorm":${joint.pairedRightDegenerateNorm},"pairedRightReference":$pairedRight},"pairs":$frozenPairs,"leftResidualGramMatrix":${jmatrix(frozenAudit.leftResidualGramMatrix)},"leftResidualNormalizedCorrelationMatrix":${jmatrix(frozenAudit.leftResidualCorrelationMatrix)},"leftMaximumAbsoluteOffDiagonalCorrelation":${jnum(frozenAudit.leftMaximumAbsoluteOffDiagonalCorrelation)},"rightResidualGramMatrix":${jmatrix(frozenAudit.rightResidualGramMatrix)},"rightResidualNormalizedCorrelationMatrix":${jmatrix(frozenAudit.rightResidualCorrelationMatrix)},"rightMaximumAbsoluteOffDiagonalCorrelation":${jnum(frozenAudit.rightMaximumAbsoluteOffDiagonalCorrelation)}},"sequentialCorrectionExpansionTrace":$expansionTrace,"smallestRitzPairs":$pairs}"""
         }
         return """{"interRestartTrackingConfiguration":{"vectorNormFloor":$INTER_RESTART_VECTOR_NORM_FLOOR,"orthogonalityTolerance":$INTER_RESTART_ORTHOGONALITY_TOLERANCE,"cosineDivision":"dot / normA / normB"},"rows":${d.rows},"columns":${d.columns},"startingSeed":${d.startingSeed},"requestedInitialKrylovPairs":${d.requestedInitialKrylovPairs},"actualInitialKrylovPairs":${d.actualInitialKrylovPairs},"requestedRestarts":${d.requestedRestarts},"actualRestarts":${d.actualRestarts},"retainedRitzPairs":${d.retainedRitzPairs},"maximumBasisOrthogonalityLeakage":${jnum(d.maximumBasisOrthogonalityLeakage)},"initialCompatibleLeftVectorNorm":${jnum(d.initialCompatibleLeftVectorNorm)},"rowSpacePreservedByConstruction":${d.rowSpacePreservedByConstruction},"initialization":"u0=normalize(A_C z); v1=normalize(A_C^T u0), u0 in range(A_C)","rightSpaceInvariant":"right vectors are A_C^T images or row-space combinations and A_C^T residuals; no numerical nullspace projector is assembled","method":"THICK_RESTARTED_TWO_SIDED_RESIDUAL_EXPANSION_WITH_FROZEN_BASIS_GRAM_AUDIT","operatorApplication":"direct A_C and A_C^T; no global A_C^T A_C formation","relativeResidualTolerance":${d.relativeResidualTolerance},"relativeStabilityTolerance":${d.relativeStabilityTolerance},"weakestRitzPairsConverged":${d.weakestRitzPairsConverged},"stableAcrossLastRestarts":${d.stableAcrossLastRestarts},"iterations":$history,"interpretation":"Frozen-basis innovation is measured independently for each retained pair against the same immutable retained bases before sequential corrections; Gram and normalized-correlation matrices show dependence among these innovations. Sequential expansion is reported separately. Correlations for innovations below correlationNormFloor are null. Existing two-sided residual and cross-restart stability gates are unchanged; no smallest-nonzero singular value is inferred unless both gates pass."}"""
     }
@@ -4719,7 +4806,23 @@ private fun jcombined54(d: Combined54Check): String {
         assertTrue("exploratory expansion counts must describe actual appended basis vectors",
             cThickRestartedGolubKahanExploratory.iterations.all { step ->
                 step.actualLeftVectorsAppended >= 0 && step.actualRightVectorsAppended >= 0 &&
-                    step.preparedLeftBasisSize >= 0 && step.preparedRightBasisSize >= 0
+                    step.preparedLeftBasisSize >= 0 && step.preparedRightBasisSize >= 0 &&
+                    step.actualLeftVectorsAppended == step.appendedCorrectionPairs &&
+                    step.actualRightVectorsAppended == step.appendedCorrectionPairs
+            })
+        assertTrue("final restart must be a projection-only pass, not a failed candidate expansion",
+            cThickRestartedGolubKahanExploratory.iterations.last().let { step ->
+                !step.expansionAttempted && step.candidateAttemptCount == 0 &&
+                    step.terminationReason == "FINAL_PROJECTION_NO_EXPANSION_ATTEMPT" &&
+                    step.expansionOutcome == "NOT_RUN_FINAL_PROJECTION"
+            })
+        assertTrue("non-final restarts must classify candidate attempts and termination",
+            cThickRestartedGolubKahanExploratory.iterations.dropLast(1).all { step ->
+                step.expansionAttempted && step.candidateAttemptCount ==
+                    step.acceptedCandidateAttemptCount + step.rejectedCandidateAttemptCount &&
+                    step.terminationReason in setOf(
+                        "ZERO_ACCEPTED_EXPANSION_PAIRS", "CONTINUE_AFTER_ACCEPTED_EXPANSION"
+                    )
             })
         val exploratoryRestartJson = cThickRestartedGolubKahanExploratory.iterations.joinToString(
             prefix = "[", postfix = "]"
@@ -4733,6 +4836,25 @@ private fun jcombined54(d: Combined54Check): String {
                 "\"actualRightVectorsAppended\":${step.actualRightVectorsAppended}," +
                 "\"preparedLeftBasisSize\":${step.preparedLeftBasisSize}," +
                 "\"preparedRightBasisSize\":${step.preparedRightBasisSize}," +
+                "\"expansionAttempted\":${step.expansionAttempted}," +
+                "\"candidateAttemptCount\":${step.candidateAttemptCount}," +
+                "\"acceptedCandidateAttemptCount\":${step.acceptedCandidateAttemptCount}," +
+                "\"rejectedCandidateAttemptCount\":${step.rejectedCandidateAttemptCount}," +
+                "\"retainedPairsWithoutCandidateAttempt\":${step.retainedPairsWithoutCandidateAttempt}," +
+                "\"expansionOutcome\":${jstr(step.expansionOutcome)}," +
+                "\"terminationReason\":${jstr(step.terminationReason)}," +
+                "\"previousRightCorrectionRetainedProjectionFraction\":" +
+                    (step.previousRightCorrectionRetainedProjectionFraction?.let { jnum(it) } ?: "null") + "," +
+                "\"previousRightCorrectionRetainedComplementNorm\":" +
+                    (step.previousRightCorrectionRetainedComplementNorm?.let { jnum(it) } ?: "null") + "," +
+                "\"previousRightCorrectionRetainedComplementFraction\":" +
+                    (step.previousRightCorrectionRetainedComplementFraction?.let { jnum(it) } ?: "null") + "," +
+                "\"acceptedRightCorrectionRetainedProjectionFraction\":" +
+                    (step.acceptedRightCorrectionRetainedProjectionFraction?.let { jnum(it) } ?: "null") + "," +
+                "\"acceptedRightCorrectionRetainedComplementNorm\":" +
+                    (step.acceptedRightCorrectionRetainedComplementNorm?.let { jnum(it) } ?: "null") + "," +
+                "\"acceptedRightCorrectionRetainedComplementFraction\":" +
+                    (step.acceptedRightCorrectionRetainedComplementFraction?.let { jnum(it) } ?: "null") + "," +
                 "\"maximumRelativeChangeFromPreviousRestart\":" +
                 (step.maximumRelativeChangeFromPreviousRestart?.let { jnum(it) } ?: "null") +
                 ",\"weakestRitzPairs\":$weakest}"
