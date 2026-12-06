@@ -833,6 +833,17 @@ private data class ModularPrimeRank(
     )
     private data class FrozenBasisInnovationAudit(
         val pairTraces: List<FrozenBasisInnovationTrace>,
+        /** Raw residual columns, in retained Ritz-pair order: 3300 x retainedCount. */
+        val leftResidualColumns: List<DoubleArray>,
+        /** Raw residual columns, in the identical retained Ritz-pair order: 3072 x retainedCount. */
+        val rightResidualColumns: List<DoubleArray>,
+        /** Frozen-basis innovations after projection, retained separately from raw residuals. */
+        val frozenLeftInnovationColumns: List<DoubleArray>,
+        val frozenRightInnovationColumns: List<DoubleArray>,
+        val leftResidualRowCount: Int,
+        val rightResidualRowCount: Int,
+        val residualColumnCount: Int,
+        val retainedPairIndices: List<Int>,
         val leftResidualGramMatrix: Array<DoubleArray>,
         val leftResidualCorrelationMatrix: Array<DoubleArray>,
         val rightResidualGramMatrix: Array<DoubleArray>,
@@ -921,6 +932,10 @@ private data class ModularPrimeRank(
         require(retained.isNotEmpty())
         val frozenLeftBasis = retained.map { it.leftVector.copyOf() }
         val frozenRightBasis = retained.map { it.rightVector.copyOf() }
+        // Preserve raw residuals and frozen-basis innovations as actual columns.
+        // Column j always corresponds to retained[j] on both operator sides.
+        val leftResidualColumns = ArrayList<DoubleArray>(retained.size)
+        val rightResidualColumns = ArrayList<DoubleArray>(retained.size)
         val leftInnovations = ArrayList<DoubleArray>(retained.size)
         val rightInnovations = ArrayList<DoubleArray>(retained.size)
         val traces = ArrayList<FrozenBasisInnovationTrace>(retained.size)
@@ -935,6 +950,14 @@ private data class ModularPrimeRank(
             axpy(rawRight, -sigma, pair.rightVector)
             val rawLeftNorm = norm(rawLeft)
             val rawRightNorm = norm(rawRight)
+            require(rawLeft.size == rows.size) {
+                "Left residual column $index has ${rawLeft.size} rows; expected ${rows.size}"
+            }
+            require(rawRight.size == columnCount) {
+                "Right residual column $index has ${rawRight.size} rows; expected $columnCount"
+            }
+            leftResidualColumns += rawLeft.copyOf()
+            rightResidualColumns += rawRight.copyOf()
 
             // Each candidate is projected only against immutable copies of the
             // 12 retained Ritz vectors; no earlier residual correction can mask it.
@@ -986,13 +1009,35 @@ private data class ModularPrimeRank(
         val rightGram = gram(rightInnovations)
         val leftCorrelation = correlations(leftGram, leftInnovations)
         val rightCorrelation = correlations(rightGram, rightInnovations)
+        // Matrix orientation is explicit: each list entry is one column.
+        // The left/right lists share the exact retained Ritz-pair index ordering.
+        check(leftResidualColumns.size == retained.size && rightResidualColumns.size == retained.size)
+        check(leftInnovations.size == retained.size && rightInnovations.size == retained.size)
+        check(leftResidualColumns.all { it.size == rows.size })
+        check(leftInnovations.all { it.size == rows.size })
+        check(rightResidualColumns.all { it.size == columnCount })
+        check(rightInnovations.all { it.size == columnCount })
         return FrozenBasisInnovationAudit(
-            traces, leftGram, leftCorrelation, rightGram, rightCorrelation,
-            maximumAbsoluteOffDiagonalCorrelation(leftCorrelation),
-            maximumAbsoluteOffDiagonalCorrelation(rightCorrelation),
-            maximumFrozenLeftProjectionLeakage,
-            maximumFrozenRightProjectionLeakage,
-            correlationNormFloor
+            pairTraces = traces,
+            leftResidualColumns = leftResidualColumns.map { it.copyOf() },
+            rightResidualColumns = rightResidualColumns.map { it.copyOf() },
+            frozenLeftInnovationColumns = leftInnovations.map { it.copyOf() },
+            frozenRightInnovationColumns = rightInnovations.map { it.copyOf() },
+            leftResidualRowCount = rows.size,
+            rightResidualRowCount = columnCount,
+            residualColumnCount = retained.size,
+            retainedPairIndices = retained.indices.toList(),
+            leftResidualGramMatrix = leftGram,
+            leftResidualCorrelationMatrix = leftCorrelation,
+            rightResidualGramMatrix = rightGram,
+            rightResidualCorrelationMatrix = rightCorrelation,
+            leftMaximumAbsoluteOffDiagonalCorrelation =
+                maximumAbsoluteOffDiagonalCorrelation(leftCorrelation),
+            rightMaximumAbsoluteOffDiagonalCorrelation =
+                maximumAbsoluteOffDiagonalCorrelation(rightCorrelation),
+            maximumFrozenLeftProjectionLeakage = maximumFrozenLeftProjectionLeakage,
+            maximumFrozenRightProjectionLeakage = maximumFrozenRightProjectionLeakage,
+            correlationNormFloor = correlationNormFloor
         )
     }
 
