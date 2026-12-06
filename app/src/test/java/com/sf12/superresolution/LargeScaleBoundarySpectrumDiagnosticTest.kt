@@ -4341,7 +4341,7 @@ private fun jcombined54(d: Combined54Check): String {
         val nonFiniteNorm = vectorPairAudit(doubleArrayOf(Double.NaN, 0.0), unit, true)
         assertTrue(nonFiniteNorm.dot.value == null && !nonFiniteNorm.dot.valid && nonFiniteNorm.dot.passed == null)
         assertTrue(nonFiniteNorm.cosine.value == null && !nonFiniteNorm.cosine.valid && nonFiniteNorm.cosine.passed == null)
-        val nonFiniteDot = vectorPairAudit(doubleArrayOf(Double.MAX_VALUE, 0.0), doubleArrayOf(2.0, 0.0), true)
+        val nonFiniteDot = vectorPairAudit(doubleArrayOf(1e154, 1e154), doubleArrayOf(1e154, 1e154), true)
         assertTrue(nonFiniteDot.dot.value == null && !nonFiniteDot.dot.valid && nonFiniteDot.dot.passed == null)
         assertTrue(nonFiniteDot.cosine.value == null && !nonFiniteDot.cosine.valid && nonFiniteDot.cosine.passed == null)
         assertTrue(!scalarAuditJson(nonFiniteDot.dot).contains("NaN"))
