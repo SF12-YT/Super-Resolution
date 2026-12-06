@@ -564,7 +564,7 @@ private data class ModularPrimeRank(
         val postCleaningColumnCount: Int,
         val sigmaMax: Double,
         val fixedTolerance: Double,
-        val preSingularValues: Double,
+        val preSingularValues: DoubleArray,
         val postSingularValues: DoubleArray,
         val preCleaningRank: Int,
         val postCleaningRank: Int,
