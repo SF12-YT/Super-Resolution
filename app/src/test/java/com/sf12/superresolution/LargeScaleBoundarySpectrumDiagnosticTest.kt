@@ -78,6 +78,15 @@ class LargeScaleBoundarySpectrumDiagnosticTest {
         val previousCorrectionRetainedSubspaceProjectionFraction: Double?,
         val currentRawRightResidualPreviousCorrectionCosine: Double?,
         val currentRightInnovationPreviousCorrectionCosine: Double?,
+        val fallbackAdjointImagePreviousCorrectionCosine: Double?,
+        val fallbackPostMgsPreviousCorrectionCosine: Double?,
+        val fallbackAcceptedCorrectionPreviousCorrectionCosine: Double?,
+        val previousAcceptedRightCorrectionRestart: Int?,
+        val previousAcceptedRightCorrectionRetainedIndex: Int?,
+        val currentCorrectionRestart: Int,
+        val currentCorrectionRetainedIndex: Int,
+        val previousCorrectionPairingValid: Boolean?,
+        val previousCorrectionDimensionMatches: Boolean?,
         val rightBasisPreOrthogonalityDefectFrobenius: Double?,
         val rightBasisPostOrthogonalityDefectFrobenius: Double?
     )
@@ -1634,6 +1643,28 @@ private data class ModularPrimeRank(
                 context.currentRightInnovationPreviousCorrectionCosine
             ),
             jsonDiagnosticNumberFields(
+                "fallbackAdjointImagePreviousCorrectionCosine",
+                context.fallbackAdjointImagePreviousCorrectionCosine
+            ),
+            jsonDiagnosticNumberFields(
+                "fallbackPostMgsPreviousCorrectionCosine",
+                context.fallbackPostMgsPreviousCorrectionCosine
+            ),
+            jsonDiagnosticNumberFields(
+                "fallbackAcceptedCorrectionPreviousCorrectionCosine",
+                context.fallbackAcceptedCorrectionPreviousCorrectionCosine
+            ),
+            "\"previousAcceptedRightCorrectionRestart\":" +
+                (context.previousAcceptedRightCorrectionRestart?.toString() ?: "null"),
+            "\"previousAcceptedRightCorrectionRetainedIndex\":" +
+                (context.previousAcceptedRightCorrectionRetainedIndex?.toString() ?: "null"),
+            "\"currentCorrectionRestart\":" + context.currentCorrectionRestart,
+            "\"currentCorrectionRetainedIndex\":" + context.currentCorrectionRetainedIndex,
+            "\"previousCorrectionPairingValid\":" +
+                (context.previousCorrectionPairingValid?.toString() ?: "null"),
+            "\"previousCorrectionDimensionMatches\":" +
+                (context.previousCorrectionDimensionMatches?.toString() ?: "null"),
+            jsonDiagnosticNumberFields(
                 "rightBasisPreOrthogonalityDefectFrobenius",
                 context.rightBasisPreOrthogonalityDefectFrobenius
             ),
@@ -1698,6 +1729,8 @@ private data class ModularPrimeRank(
         var previousRawWeakestLeftResidual: DoubleArray? = null
         var previousAcceptedLeftCorrection: DoubleArray? = null
         var previousAcceptedRightCorrection: DoubleArray? = null
+        var previousAcceptedRightCorrectionRestart: Int? = null
+        var previousAcceptedRightCorrectionRetainedIndex: Int? = null
         var actualRestarts = 0
         for (restart in 0..restartCount) {
             val basisCheckpointAudits = mutableListOf<BasisCheckpointAudit>()
@@ -1770,6 +1803,11 @@ private data class ModularPrimeRank(
             var weakestRightCorrectionSourceSide: String? = null
             var weakestRawRightResidualPreviousCorrectionCosine: Double? = null
             var weakestInnovationRightResidualPreviousCorrectionCosine: Double? = null
+            var weakestFallbackAdjointImagePreviousCorrectionCosine: Double? = null
+            var weakestFallbackPostMgsPreviousCorrectionCosine: Double? = null
+            var weakestFallbackAcceptedCorrectionPreviousCorrectionCosine: Double? = null
+            var weakestPreviousCorrectionPairingValid: Boolean? = null
+            var weakestPreviousCorrectionDimensionMatches: Boolean? = null
             for ((retainedIndex, pair) in retained.withIndex()) {
                 val sigma = pair.check.singularValueRitz
                 val rLeft = sparseMeasurementApply(rows, pair.rightVector)
@@ -1781,6 +1819,14 @@ private data class ModularPrimeRank(
                 // corrections in this restart; frozen values remain separate.
                 val rawLeftResidualNorm = norm(rLeft)
                 val rawRightResidualNorm = norm(rRight)
+                if (retainedIndex == 0) {
+                    weakestPreviousCorrectionPairingValid =
+                        previousAcceptedRightCorrection != null &&
+                            previousAcceptedRightCorrectionRestart == restart - 1 &&
+                            previousAcceptedRightCorrectionRetainedIndex == 0
+                    weakestPreviousCorrectionDimensionMatches =
+                        previousAcceptedRightCorrection?.size == columnCount
+                }
                 if (retainedIndex == 0) {
                     weakestRawRightResidualPreviousCorrectionCosine =
                         stableDiagnosticCosine(previousAcceptedRightCorrection, rRight)
@@ -1827,8 +1873,16 @@ private data class ModularPrimeRank(
                 if (leftCorrection == null && nl > INTER_RESTART_VECTOR_NORM_FLOOR && nl.isFinite()) {
                     val candidateLeft = scale(rLeft, 1.0 / nl)
                     val candidateRight = sparseMeasurementAdjoint(rows, candidateLeft, columnCount)
+                    if (retainedIndex == 0) {
+                        weakestFallbackAdjointImagePreviousCorrectionCosine =
+                            stableDiagnosticCosine(previousAcceptedRightCorrection, candidateRight)
+                    }
                     val pairedImageNorm = norm(candidateRight)
                     val pairedLeakage = reorthogonalize(candidateRight, restartedRight)
+                    if (retainedIndex == 0) {
+                        weakestFallbackPostMgsPreviousCorrectionCosine =
+                            stableDiagnosticCosine(previousAcceptedRightCorrection, candidateRight)
+                    }
                     maximumLeakage = max(maximumLeakage, pairedLeakage)
                     val candidateRightNorm = norm(candidateRight)
                     val pairedImageFraction =
@@ -1841,6 +1895,10 @@ private data class ModularPrimeRank(
                     if (accepted) {
                         leftCorrection = candidateLeft
                         rightCorrection = scale(candidateRight, 1.0 / candidateRightNorm)
+                        if (retainedIndex == 0) {
+                            weakestFallbackAcceptedCorrectionPreviousCorrectionCosine =
+                                stableDiagnosticCosine(previousAcceptedRightCorrection, rightCorrection)
+                        }
                     }
                 }
                 if (leftCorrection != null && rightCorrection != null) {
@@ -1903,6 +1961,19 @@ private data class ModularPrimeRank(
                         weakestRawRightResidualPreviousCorrectionCosine,
                     currentRightInnovationPreviousCorrectionCosine =
                         weakestInnovationRightResidualPreviousCorrectionCosine,
+                    fallbackAdjointImagePreviousCorrectionCosine =
+                        weakestFallbackAdjointImagePreviousCorrectionCosine,
+                    fallbackPostMgsPreviousCorrectionCosine =
+                        weakestFallbackPostMgsPreviousCorrectionCosine,
+                    fallbackAcceptedCorrectionPreviousCorrectionCosine =
+                        weakestFallbackAcceptedCorrectionPreviousCorrectionCosine,
+                    previousAcceptedRightCorrectionRestart = previousAcceptedRightCorrectionRestart,
+                    previousAcceptedRightCorrectionRetainedIndex =
+                        previousAcceptedRightCorrectionRetainedIndex,
+                    currentCorrectionRestart = restart,
+                    currentCorrectionRetainedIndex = 0,
+                    previousCorrectionPairingValid = weakestPreviousCorrectionPairingValid,
+                    previousCorrectionDimensionMatches = weakestPreviousCorrectionDimensionMatches,
                     rightBasisPreOrthogonalityDefectFrobenius =
                         krylovBasisAudit.right.preOrthogonalityDefectFrobenius,
                     rightBasisPostOrthogonalityDefectFrobenius =
@@ -1922,6 +1993,10 @@ private data class ModularPrimeRank(
             previousRawWeakestLeftResidual = currentRawWeakestLeftResidual.copyOf()
             previousAcceptedLeftCorrection = weakestLeftCorrection?.copyOf()
             previousAcceptedRightCorrection = weakestRightCorrection?.copyOf()
+            previousAcceptedRightCorrectionRestart =
+                weakestRightCorrection?.let { restart }
+            previousAcceptedRightCorrectionRetainedIndex =
+                weakestRightCorrection?.let { 0 }
             previousSmallest = currentValues
             if (appended == 0) break
             leftBasis.clear()
