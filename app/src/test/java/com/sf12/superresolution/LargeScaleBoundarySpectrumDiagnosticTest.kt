@@ -89,8 +89,15 @@ class LargeScaleBoundarySpectrumDiagnosticTest {
     }
     private fun scalarAuditJson(a: ScalarAudit): String =
         """{"value":${a.value?.let { jnum(it) } ?: "null"},"valid":${a.valid},"passed":${a.passed?.toString() ?: "null"},"normA":${a.normA?.let { jnum(it) } ?: "null"},"normB":${a.normB?.let { jnum(it) } ?: "null"}}"""
-    private fun scalarAuditDiagnostic(name: String, audit: ScalarAudit): String =
-        "$name(value=${audit.value}, valid=${audit.valid}, passed=${audit.passed}, normA=${audit.normA}, normB=${audit.normB})"
+    private fun scalarAuditDiagnostic(name: String, audit: ScalarAudit): String {
+        val normA = audit.normA
+        val normB = audit.normB
+        return "$name(value=${audit.value}, valid=${audit.valid}, passed=${audit.passed}, " +
+            "normA=${normA}, normAFinite=${normA?.isFinite()}, " +
+            "normABelowFloor=${normA?.let { it <= INTER_RESTART_VECTOR_NORM_FLOOR }}, " +
+            "normB=${normB}, normBFinite=${normB?.isFinite()}, " +
+            "normBBelowFloor=${normB?.let { it <= INTER_RESTART_VECTOR_NORM_FLOOR }})"
+    }
     private fun axpy(y: DoubleArray, a: Double, x: DoubleArray) {
         for (i in y.indices) y[i] += a * x[i]
     }
