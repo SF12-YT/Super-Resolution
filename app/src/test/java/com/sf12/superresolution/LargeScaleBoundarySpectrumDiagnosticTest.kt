@@ -844,6 +844,7 @@ private data class ModularPrimeRank(
         val rightResidualRowCount: Int,
         val residualColumnCount: Int,
         val retainedPairIndices: List<Int>,
+        val columnAlignmentVerified: Boolean,
         val leftResidualGramMatrix: Array<DoubleArray>,
         val leftResidualCorrelationMatrix: Array<DoubleArray>,
         val rightResidualGramMatrix: Array<DoubleArray>,
@@ -1011,8 +1012,16 @@ private data class ModularPrimeRank(
         val rightCorrelation = correlations(rightGram, rightInnovations)
         // Matrix orientation is explicit: each list entry is one column.
         // The left/right lists share the exact retained Ritz-pair index ordering.
-        check(leftResidualColumns.size == retained.size && rightResidualColumns.size == retained.size)
-        check(leftInnovations.size == retained.size && rightInnovations.size == retained.size)
+        val expectedPairIndices = retained.indices.toList()
+        check(leftResidualColumns.size == retained.size)
+        check(rightResidualColumns.size == retained.size)
+        check(leftInnovations.size == retained.size)
+        check(rightInnovations.size == retained.size)
+        check(traces.map { it.retainedPairIndex } == expectedPairIndices)
+        check(leftResidualColumns.size == rightResidualColumns.size)
+        check(leftInnovations.size == rightInnovations.size)
+        check(leftResidualColumns.size == leftInnovations.size)
+        check(rightResidualColumns.size == rightInnovations.size)
         check(leftResidualColumns.all { it.size == rows.size })
         check(leftInnovations.all { it.size == rows.size })
         check(rightResidualColumns.all { it.size == columnCount })
@@ -1026,7 +1035,8 @@ private data class ModularPrimeRank(
             leftResidualRowCount = rows.size,
             rightResidualRowCount = columnCount,
             residualColumnCount = retained.size,
-            retainedPairIndices = retained.indices.toList(),
+            retainedPairIndices = expectedPairIndices,
+            columnAlignmentVerified = true,
             leftResidualGramMatrix = leftGram,
             leftResidualCorrelationMatrix = leftCorrelation,
             rightResidualGramMatrix = rightGram,
