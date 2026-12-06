@@ -1366,6 +1366,16 @@ private data class ModularPrimeRank(
         val maximumFrozenRightProjectionLeakage: Double,
         val correlationNormFloor: Double
     )
+    private data class RitzContinuitySideAudit(
+        val available: Boolean, val unavailableReason: String?,
+        val bestMatchPreviousIndices: IntArray, val bestMatchAbsoluteOverlaps: DoubleArray,
+        val principalAngleCosines: DoubleArray, val principalAnglesRadians: DoubleArray,
+        val pairSubspaceDelta: DoubleArray
+    )
+    private data class RitzContinuityAudit(
+        val previousRestart: Int, val currentRestart: Int, val fixedSubspaceDimension: Int,
+        val valueMovementLabel: String, val left: RitzContinuitySideAudit, val right: RitzContinuitySideAudit
+    )
     private data class ThickRestartIteration(
         val restart: Int, val projectedDimension: Int,
         val smallestRitzPairs: List<SingularRitzCheck>, val appendedCorrectionPairs: Int,
@@ -1375,6 +1385,7 @@ private data class ModularPrimeRank(
         val basisCheckpointAudits: List<BasisCheckpointAudit>,
         val retainedDiscardedOverlapAudit: RetainedDiscardedOverlapAudit,
         val maximumRelativeChangeFromPreviousRestart: Double?,
+        val ritzContinuityAudit: RitzContinuityAudit? = null,
         val actualLeftVectorsAppended: Int = 0,
         val actualRightVectorsAppended: Int = 0,
         val preparedLeftBasisSize: Int = 0,
@@ -1445,6 +1456,63 @@ private data class ModularPrimeRank(
         }
         return result
     }
+    private fun ritzContinuitySideAudit(
+        previousVectors: List<DoubleArray>, currentVectors: List<DoubleArray>, fixedDimension: Int
+    ): RitzContinuitySideAudit {
+        fun unavailable(reason: String) = RitzContinuitySideAudit(
+            false, reason, IntArray(0), DoubleArray(0), DoubleArray(0), DoubleArray(0), DoubleArray(0)
+        )
+        if (previousVectors.size != fixedDimension || currentVectors.size != fixedDimension)
+            return unavailable("FIXED_DIMENSION_MISMATCH")
+        if (previousVectors.isEmpty() || previousVectors.any { it.size != previousVectors.first().size } ||
+            currentVectors.any { it.size != previousVectors.first().size })
+            return unavailable("VECTOR_DIMENSION_MISMATCH")
+        val previousQ = cleanedProjectionBasisByTwoPassMgs(previousVectors)
+            ?: return unavailable("PREVIOUS_SUBSPACE_ORTHONORMALIZATION_FAILED")
+        val currentQ = cleanedProjectionBasisByTwoPassMgs(currentVectors)
+            ?: return unavailable("CURRENT_SUBSPACE_ORTHONORMALIZATION_FAILED")
+        if (previousQ.size != fixedDimension || currentQ.size != fixedDimension)
+            return unavailable("ORTHONORMALIZED_SUBSPACE_RANK_MISMATCH")
+        val crossGram = Array(fixedDimension) { i ->
+            DoubleArray(fixedDimension) { j -> dot(previousQ[i], currentQ[j]) }
+        }
+        val svd = oneSidedJacobiSvd(crossGram)
+        if (!svd.converged) return unavailable("CROSS_GRAM_SVD_DID_NOT_CONVERGE")
+        // Local Jacobi SVD sorts ascending; reverse for descending cosines.
+        val cosines = svd.singularValues.reversedArray().map { it.coerceIn(0.0, 1.0) }.toDoubleArray()
+        val angles = DoubleArray(cosines.size) { acos(cosines[it]) }
+        val indices = IntArray(fixedDimension)
+        val overlaps = DoubleArray(fixedDimension)
+        val deltas = DoubleArray(fixedDimension)
+        val strongestSubspaceCosine = cosines.firstOrNull()
+            ?: return unavailable("EMPTY_PRINCIPAL_ANGLE_SPECTRUM")
+        for (currentIndex in 0 until fixedDimension) {
+            var bestIndex = -1
+            var bestOverlap = -1.0
+            for (previousIndex in 0 until fixedDimension) {
+                val overlap = stableDiagnosticCosine(
+                    previousVectors[previousIndex], currentVectors[currentIndex]
+                )?.let { abs(it) } ?: continue
+                if (overlap > bestOverlap) { bestOverlap = overlap; bestIndex = previousIndex }
+            }
+            if (bestIndex < 0 || !bestOverlap.isFinite()) return unavailable("PAIR_OVERLAP_UNAVAILABLE")
+            indices[currentIndex] = bestIndex
+            overlaps[currentIndex] = bestOverlap
+            deltas[currentIndex] = bestOverlap - strongestSubspaceCosine
+        }
+        return RitzContinuitySideAudit(true, null, indices, overlaps, cosines, angles, deltas)
+    }
+
+    private fun ritzContinuityAudit(
+        previousRestart: Int, currentRestart: Int,
+        previous: List<LiftedSingularRitz>, current: List<LiftedSingularRitz>, fixedDimension: Int
+    ) = RitzContinuityAudit(
+        previousRestart, currentRestart, fixedDimension,
+        "SORTED_RITZ_VALUE_MOVEMENT_NOT_PAIR_IDENTITY",
+        ritzContinuitySideAudit(previous.map { it.leftVector }, current.map { it.leftVector }, fixedDimension),
+        ritzContinuitySideAudit(previous.map { it.rightVector }, current.map { it.rightVector }, fixedDimension)
+    )
+
     private fun maximumAbsoluteOffDiagonalCorrelation(matrix: Array<DoubleArray>): Double {
         var maximum = 0.0
         var found = false
@@ -1923,6 +1991,7 @@ private data class ModularPrimeRank(
         val stabilityTolerance = 1e-3
         val history = mutableListOf<ThickRestartIteration>()
         var previousSmallest: List<Double>? = null
+        var previousWeakestLifted: List<LiftedSingularRitz>? = null
         var previousRawWeakestLeftResidual: DoubleArray? = null
         var previousAcceptedLeftCorrection: DoubleArray? = null
         var previousAcceptedRightCorrection: DoubleArray? = null
@@ -1950,7 +2019,11 @@ private data class ModularPrimeRank(
             check(lifted.size >= reportedWeakPairs) {
                 "Thick-restarted projection produced too few finite singular Ritz pairs"
             }
-            val weakest = lifted.take(reportedWeakPairs).map { it.check }
+            val currentWeakestLifted = lifted.take(reportedWeakPairs)
+            val weakest = currentWeakestLifted.map { it.check }
+            val continuityAudit = previousWeakestLifted?.let { previous ->
+                ritzContinuityAudit(restart - 1, restart, previous, currentWeakestLifted, reportedWeakPairs)
+            }
             val currentValues = weakest.map { it.singularValueRitz }
             val relativeChange = previousSmallest?.let { previous ->
                 var largest = 0.0
@@ -2005,6 +2078,7 @@ private data class ModularPrimeRank(
                 history += ThickRestartIteration(
                     restart, rightBasis.size, weakest, 0, emptyList(), finalTracking,
                     frozenAudit, basisCheckpointAudits, overlapAudit, relativeChange,
+                    ritzContinuityAudit = continuityAudit,
                     preparedLeftBasisSize = leftBasis.size,
                     preparedRightBasisSize = rightBasis.size,
                     expansionAttempted = false,
@@ -2547,6 +2621,7 @@ private data class ModularPrimeRank(
             history += ThickRestartIteration(
                 restart, rightBasis.size, weakest, appended, expansionTrace, tracking,
                 frozenAudit, basisCheckpointAudits, overlapAudit, relativeChange,
+                ritzContinuityAudit = continuityAudit,
                 actualLeftVectorsAppended = restartedLeft.size - retained.size,
                 actualRightVectorsAppended = restartedRight.size - retained.size,
                 preparedLeftBasisSize = restartedLeft.size,
@@ -2579,6 +2654,9 @@ private data class ModularPrimeRank(
             previousAcceptedRightCorrectionRetainedIndex =
                 weakestRightCorrection?.let { 0 }
             previousSmallest = currentValues
+            previousWeakestLifted = currentWeakestLifted.map {
+                LiftedSingularRitz(it.check, it.leftVector.copyOf(), it.rightVector.copyOf())
+            }
             if (appended == 0) break
             leftBasis.clear()
             leftBasis.addAll(restartedLeft)
@@ -4506,13 +4584,21 @@ private fun jgolubKahan(d: GolubKahanDiagnostic): String {
             val rightInnovation = t.rightResidualInnovationNorm?.let { jnum(it) } ?: "null"
             val rightAppended = t.appendedRightCorrectionNorm?.let { jnum(it) } ?: "null"
             val rightSource = t.rightCorrectionSourceSide?.let { jstr(it) } ?: "null"
+            fun jritzContinuitySide(side: RitzContinuitySideAudit): String {
+                val indices = side.bestMatchPreviousIndices.joinToString(prefix = "[", postfix = "]")
+                val reason = side.unavailableReason?.let { jstr(it) } ?: "null"
+                return """{"available":${side.available},"unavailableReason":$reason,"bestMatchPreviousIndices":$indices,"bestMatchAbsoluteOverlaps":${jarr(side.bestMatchAbsoluteOverlaps.asIterable())},"principalAngleCosines":${jarr(side.principalAngleCosines.asIterable())},"principalAnglesRadians":${jarr(side.principalAnglesRadians.asIterable())},"pairSubspaceDelta":${jarr(side.pairSubspaceDelta.asIterable())}}"""
+            }
+            val continuity = step.ritzContinuityAudit?.let { audit ->
+                """{"previousRestart":${audit.previousRestart},"currentRestart":${audit.currentRestart},"fixedSubspaceDimension":${audit.fixedSubspaceDimension},"valueMovementLabel":${jstr(audit.valueMovementLabel)},"left":${jritzContinuitySide(audit.left)},"right":${jritzContinuitySide(audit.right)}}"""
+            } ?: "null"
             val previousProjection = step.previousRightCorrectionRetainedProjectionFraction?.let { jnum(it) } ?: "null"
             val previousComplementNorm = step.previousRightCorrectionRetainedComplementNorm?.let { jnum(it) } ?: "null"
             val previousComplementFraction = step.previousRightCorrectionRetainedComplementFraction?.let { jnum(it) } ?: "null"
             val acceptedProjection = step.acceptedRightCorrectionRetainedProjectionFraction?.let { jnum(it) } ?: "null"
             val acceptedComplementNorm = step.acceptedRightCorrectionRetainedComplementNorm?.let { jnum(it) } ?: "null"
             val acceptedComplementFraction = step.acceptedRightCorrectionRetainedComplementFraction?.let { jnum(it) } ?: "null"
-            """{"restart":${step.restart},"projectedDimension":${step.projectedDimension},"appendedCorrectionPairs":${step.appendedCorrectionPairs},"maximumRelativeChangeFromPreviousRestart":$change,"expansionAttempted":${step.expansionAttempted},"candidateAttemptCount":${step.candidateAttemptCount},"acceptedCandidateAttemptCount":${step.acceptedCandidateAttemptCount},"rejectedCandidateAttemptCount":${step.rejectedCandidateAttemptCount},"retainedPairsWithoutCandidateAttempt":${step.retainedPairsWithoutCandidateAttempt},"expansionOutcome":${jstr(step.expansionOutcome)},"terminationReason":${jstr(step.terminationReason)},"previousRightCorrectionRetainedProjectionFraction":$previousProjection,"previousRightCorrectionRetainedComplementNorm":$previousComplementNorm,"previousRightCorrectionRetainedComplementFraction":$previousComplementFraction,"acceptedRightCorrectionRetainedProjectionFraction":$acceptedProjection,"acceptedRightCorrectionRetainedComplementNorm":$acceptedComplementNorm,"acceptedRightCorrectionRetainedComplementFraction":$acceptedComplementFraction,"interRestartTracking":{"crossSubspaceCosine":${scalarAuditJson(t.crossSubspaceCosine)},"previousLeftCorrectionResidualDot":${scalarAuditJson(t.previousLeftCorrectionResidualDot)},"previousLeftCorrectionResidualCosine":${scalarAuditJson(t.previousLeftCorrectionResidualCosine)},"successiveLeftCorrectionCosine":${scalarAuditJson(t.successiveLeftCorrectionCosine)},"successiveRightCorrectionCosine":${scalarAuditJson(t.successiveRightCorrectionCosine)},"rawRightResidualNorm":$rightRaw,"rightResidualInnovationNorm":$rightInnovation,"appendedRightCorrectionNorm":$rightAppended,"rightCorrectionSourceSide":$rightSource},"basisCheckpointAudits":${jBasisCheckpointAudits(step.basisCheckpointAudits)},"retainedDiscardedOverlapAudit":${jRetainedDiscardedOverlap(step.retainedDiscardedOverlapAudit)},"frozenBasisInnovation":{"basisDefinition":"each residual independently reorthogonalized against immutable copies of the same retained 12 left/right Ritz vectors; no residual correction is appended during this pass","correlationNormFloor":${jnum(frozenAudit.correlationNormFloor)},"maximumFrozenLeftProjectionLeakage":${jnum(frozenAudit.maximumFrozenLeftProjectionLeakage)},"maximumFrozenRightProjectionLeakage":${jnum(frozenAudit.maximumFrozenRightProjectionLeakage)},"columnAlignmentVerified":${frozenAudit.columnAlignmentVerified},"jointResidualSvdReference":{"svdConverged":${joint.svdConverged},"svdSweeps":${joint.svdSweeps},"leadingSingularValue":${jnum(joint.leadingSingularValue)},"secondSingularValue":${joint.secondSingularValue?.let { jnum(it) } ?: "null"},"leadingSingularValueGap":${joint.leadingSingularValueGap?.let { jnum(it) } ?: "null"},"leadingModeExplainedEnergyShare":${jnum(joint.leadingModeExplainedEnergyShare)},"uniquenessTolerance":${jnum(joint.uniquenessTolerance)},"dominantModeUnique":${joint.dominantModeUnique},"leftReference":${jarr(joint.leftReference.asIterable())},"sharedCoefficients":${jarr(joint.sharedCoefficients.asIterable())},"signLockPivotIndex":${joint.signLockPivotIndex},"signLockApplied":${joint.signLockApplied},"reconstructionResidualFrobenius":${jnum(joint.reconstructionResidualFrobenius)},"pairedRightImageNorm":${jnum(joint.pairedRightImageNorm)},"pairedRightGuardNorm":${jnum(joint.pairedRightGuardNorm)},"rightReferenceAboveSignalFloor":${joint.rightReferenceAboveSignalFloor},"pairedRightPhaseAlignment":${joint.pairedRightPhaseAlignment?.let { jnum(it) } ?: "null"},"pairedRightDimensionVerified":${joint.pairedRightDimensionVerified},"pairedRightDegenerateNorm":${joint.pairedRightDegenerateNorm},"pairedRightReference":$pairedRight},"pairs":$frozenPairs,"leftResidualGramMatrix":${jmatrix(frozenAudit.leftResidualGramMatrix)},"leftResidualNormalizedCorrelationMatrix":${jmatrix(frozenAudit.leftResidualCorrelationMatrix)},"leftMaximumAbsoluteOffDiagonalCorrelation":${jnum(frozenAudit.leftMaximumAbsoluteOffDiagonalCorrelation)},"rightResidualGramMatrix":${jmatrix(frozenAudit.rightResidualGramMatrix)},"rightResidualNormalizedCorrelationMatrix":${jmatrix(frozenAudit.rightResidualCorrelationMatrix)},"rightMaximumAbsoluteOffDiagonalCorrelation":${jnum(frozenAudit.rightMaximumAbsoluteOffDiagonalCorrelation)}},"sequentialCorrectionExpansionTrace":$expansionTrace,"smallestRitzPairs":$pairs}"""
+            """{"restart":${step.restart},"projectedDimension":${step.projectedDimension},"appendedCorrectionPairs":${step.appendedCorrectionPairs},"maximumRelativeChangeFromPreviousRestart":$change,"expansionAttempted":${step.expansionAttempted},"candidateAttemptCount":${step.candidateAttemptCount},"acceptedCandidateAttemptCount":${step.acceptedCandidateAttemptCount},"rejectedCandidateAttemptCount":${step.rejectedCandidateAttemptCount},"retainedPairsWithoutCandidateAttempt":${step.retainedPairsWithoutCandidateAttempt},"expansionOutcome":${jstr(step.expansionOutcome)},"terminationReason":${jstr(step.terminationReason)},"previousRightCorrectionRetainedProjectionFraction":$previousProjection,"previousRightCorrectionRetainedComplementNorm":$previousComplementNorm,"previousRightCorrectionRetainedComplementFraction":$previousComplementFraction,"ritzContinuity":$continuity,"acceptedRightCorrectionRetainedProjectionFraction":$acceptedProjection,"acceptedRightCorrectionRetainedComplementNorm":$acceptedComplementNorm,"acceptedRightCorrectionRetainedComplementFraction":$acceptedComplementFraction,"interRestartTracking":{"crossSubspaceCosine":${scalarAuditJson(t.crossSubspaceCosine)},"previousLeftCorrectionResidualDot":${scalarAuditJson(t.previousLeftCorrectionResidualDot)},"previousLeftCorrectionResidualCosine":${scalarAuditJson(t.previousLeftCorrectionResidualCosine)},"successiveLeftCorrectionCosine":${scalarAuditJson(t.successiveLeftCorrectionCosine)},"successiveRightCorrectionCosine":${scalarAuditJson(t.successiveRightCorrectionCosine)},"rawRightResidualNorm":$rightRaw,"rightResidualInnovationNorm":$rightInnovation,"appendedRightCorrectionNorm":$rightAppended,"rightCorrectionSourceSide":$rightSource},"basisCheckpointAudits":${jBasisCheckpointAudits(step.basisCheckpointAudits)},"retainedDiscardedOverlapAudit":${jRetainedDiscardedOverlap(step.retainedDiscardedOverlapAudit)},"frozenBasisInnovation":{"basisDefinition":"each residual independently reorthogonalized against immutable copies of the same retained 12 left/right Ritz vectors; no residual correction is appended during this pass","correlationNormFloor":${jnum(frozenAudit.correlationNormFloor)},"maximumFrozenLeftProjectionLeakage":${jnum(frozenAudit.maximumFrozenLeftProjectionLeakage)},"maximumFrozenRightProjectionLeakage":${jnum(frozenAudit.maximumFrozenRightProjectionLeakage)},"columnAlignmentVerified":${frozenAudit.columnAlignmentVerified},"jointResidualSvdReference":{"svdConverged":${joint.svdConverged},"svdSweeps":${joint.svdSweeps},"leadingSingularValue":${jnum(joint.leadingSingularValue)},"secondSingularValue":${joint.secondSingularValue?.let { jnum(it) } ?: "null"},"leadingSingularValueGap":${joint.leadingSingularValueGap?.let { jnum(it) } ?: "null"},"leadingModeExplainedEnergyShare":${jnum(joint.leadingModeExplainedEnergyShare)},"uniquenessTolerance":${jnum(joint.uniquenessTolerance)},"dominantModeUnique":${joint.dominantModeUnique},"leftReference":${jarr(joint.leftReference.asIterable())},"sharedCoefficients":${jarr(joint.sharedCoefficients.asIterable())},"signLockPivotIndex":${joint.signLockPivotIndex},"signLockApplied":${joint.signLockApplied},"reconstructionResidualFrobenius":${jnum(joint.reconstructionResidualFrobenius)},"pairedRightImageNorm":${jnum(joint.pairedRightImageNorm)},"pairedRightGuardNorm":${jnum(joint.pairedRightGuardNorm)},"rightReferenceAboveSignalFloor":${joint.rightReferenceAboveSignalFloor},"pairedRightPhaseAlignment":${joint.pairedRightPhaseAlignment?.let { jnum(it) } ?: "null"},"pairedRightDimensionVerified":${joint.pairedRightDimensionVerified},"pairedRightDegenerateNorm":${joint.pairedRightDegenerateNorm},"pairedRightReference":$pairedRight},"pairs":$frozenPairs,"leftResidualGramMatrix":${jmatrix(frozenAudit.leftResidualGramMatrix)},"leftResidualNormalizedCorrelationMatrix":${jmatrix(frozenAudit.leftResidualCorrelationMatrix)},"leftMaximumAbsoluteOffDiagonalCorrelation":${jnum(frozenAudit.leftMaximumAbsoluteOffDiagonalCorrelation)},"rightResidualGramMatrix":${jmatrix(frozenAudit.rightResidualGramMatrix)},"rightResidualNormalizedCorrelationMatrix":${jmatrix(frozenAudit.rightResidualCorrelationMatrix)},"rightMaximumAbsoluteOffDiagonalCorrelation":${jnum(frozenAudit.rightMaximumAbsoluteOffDiagonalCorrelation)}},"sequentialCorrectionExpansionTrace":$expansionTrace,"smallestRitzPairs":$pairs}"""
         }
         return """{"interRestartTrackingConfiguration":{"vectorNormFloor":$INTER_RESTART_VECTOR_NORM_FLOOR,"orthogonalityTolerance":$INTER_RESTART_ORTHOGONALITY_TOLERANCE,"cosineDivision":"dot / normA / normB"},"rows":${d.rows},"columns":${d.columns},"startingSeed":${d.startingSeed},"requestedInitialKrylovPairs":${d.requestedInitialKrylovPairs},"actualInitialKrylovPairs":${d.actualInitialKrylovPairs},"requestedRestarts":${d.requestedRestarts},"actualRestarts":${d.actualRestarts},"retainedRitzPairs":${d.retainedRitzPairs},"maximumBasisOrthogonalityLeakage":${jnum(d.maximumBasisOrthogonalityLeakage)},"initialCompatibleLeftVectorNorm":${jnum(d.initialCompatibleLeftVectorNorm)},"rowSpacePreservedByConstruction":${d.rowSpacePreservedByConstruction},"initialization":"u0=normalize(A_C z); v1=normalize(A_C^T u0), u0 in range(A_C)","rightSpaceInvariant":"right vectors are A_C^T images or row-space combinations and A_C^T residuals; no numerical nullspace projector is assembled","method":"THICK_RESTARTED_TWO_SIDED_RESIDUAL_EXPANSION_WITH_FROZEN_BASIS_GRAM_AUDIT","operatorApplication":"direct A_C and A_C^T; no global A_C^T A_C formation","relativeResidualTolerance":${d.relativeResidualTolerance},"relativeStabilityTolerance":${d.relativeStabilityTolerance},"weakestRitzPairsConverged":${d.weakestRitzPairsConverged},"stableAcrossLastRestarts":${d.stableAcrossLastRestarts},"iterations":$history,"interpretation":"Frozen-basis innovation is measured independently for each retained pair against the same immutable retained bases before sequential corrections; Gram and normalized-correlation matrices show dependence among these innovations. Sequential expansion is reported separately. Correlations for innovations below correlationNormFloor are null. Existing two-sided residual and cross-restart stability gates are unchanged; no smallest-nonzero singular value is inferred unless both gates pass."}"""
     }
