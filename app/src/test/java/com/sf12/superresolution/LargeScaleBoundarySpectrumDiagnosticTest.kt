@@ -53,7 +53,10 @@ class LargeScaleBoundarySpectrumDiagnosticTest {
     }
 
     private fun norm(a: DoubleArray) = sqrt(dot(a, a))
-    private data class ScalarAudit(val value: Double?, val valid: Boolean, val passed: Boolean?)
+    private data class ScalarAudit(
+        val value: Double?, val valid: Boolean, val passed: Boolean?,
+        val normA: Double? = null, val normB: Double? = null
+    )
     private data class VectorPairAudit(val dot: ScalarAudit, val cosine: ScalarAudit)
     private data class InterRestartTracking(
         val crossSubspaceCosine: ScalarAudit, val previousLeftCorrectionResidualDot: ScalarAudit,
@@ -61,22 +64,33 @@ class LargeScaleBoundarySpectrumDiagnosticTest {
         val successiveRightCorrectionCosine: ScalarAudit, val rawRightResidualNorm: Double?,
         val rightResidualInnovationNorm: Double?, val appendedRightCorrectionNorm: Double?, val rightCorrectionSourceSide: String?
     )
-    private fun invalidScalarAudit() = ScalarAudit(null, false, null)
+    private fun invalidScalarAudit(normA: Double? = null, normB: Double? = null) =
+        ScalarAudit(null, false, null, normA, normB)
     private fun vectorPairAudit(a: DoubleArray?, b: DoubleArray?, checkTolerance: Boolean): VectorPairAudit {
-        if (a == null || b == null || a.size != b.size) return VectorPairAudit(invalidScalarAudit(), invalidScalarAudit())
-        val normA = norm(a); val normB = norm(b)
-        if (!normA.isFinite() || !normB.isFinite() || normA <= INTER_RESTART_VECTOR_NORM_FLOOR || normB <= INTER_RESTART_VECTOR_NORM_FLOOR)
+        if (a == null || b == null || a.size != b.size)
             return VectorPairAudit(invalidScalarAudit(), invalidScalarAudit())
+        val normA = norm(a); val normB = norm(b)
+        if (!normA.isFinite() || !normB.isFinite() ||
+            normA <= INTER_RESTART_VECTOR_NORM_FLOOR || normB <= INTER_RESTART_VECTOR_NORM_FLOOR) {
+            val invalid = invalidScalarAudit(normA, normB)
+            return VectorPairAudit(invalid, invalid)
+        }
         val rawDot = dot(a, b)
-        if (!rawDot.isFinite()) return VectorPairAudit(invalidScalarAudit(), invalidScalarAudit())
-        val dotAudit = ScalarAudit(rawDot, true, null)
+        if (!rawDot.isFinite()) {
+            val invalid = invalidScalarAudit(normA, normB)
+            return VectorPairAudit(invalid, invalid)
+        }
+        val dotAudit = ScalarAudit(rawDot, true, null, normA, normB)
         val cosine = rawDot / normA / normB
-        if (!cosine.isFinite()) return VectorPairAudit(dotAudit, invalidScalarAudit())
+        if (!cosine.isFinite())
+            return VectorPairAudit(dotAudit, invalidScalarAudit(normA, normB))
         val passed = if (checkTolerance) abs(cosine) <= INTER_RESTART_ORTHOGONALITY_TOLERANCE else null
-        return VectorPairAudit(dotAudit, ScalarAudit(cosine, true, passed))
+        return VectorPairAudit(dotAudit, ScalarAudit(cosine, true, passed, normA, normB))
     }
     private fun scalarAuditJson(a: ScalarAudit): String =
-        """{"value":${a.value?.let { jnum(it) } ?: "null"},"valid":${a.valid},"passed":${a.passed?.toString() ?: "null"}}"""
+        """{"value":${a.value?.let { jnum(it) } ?: "null"},"valid":${a.valid},"passed":${a.passed?.toString() ?: "null"},"normA":${a.normA?.let { jnum(it) } ?: "null"},"normB":${a.normB?.let { jnum(it) } ?: "null"}}"""
+    private fun scalarAuditDiagnostic(name: String, audit: ScalarAudit): String =
+        "$name(value=${audit.value}, valid=${audit.valid}, passed=${audit.passed}, normA=${audit.normA}, normB=${audit.normB})"
     private fun axpy(y: DoubleArray, a: Double, x: DoubleArray) {
         for (i in y.indices) y[i] += a * x[i]
     }
@@ -1656,8 +1670,17 @@ private data class ModularPrimeRank(
             val tracking = InterRestartTracking(crossAudit.cosine, previousCorrectionAudit.dot, previousCorrectionAudit.cosine,
                 successiveLeftAudit.cosine, successiveRightAudit.cosine, norm(currentRawWeakestRightResidual).takeIf { it.isFinite() },
                 weakestRightResidualInnovationNorm, weakestRightCorrection?.let { norm(it).takeIf { v -> v.isFinite() } }, weakestRightCorrectionSourceSide)
-            listOf(previousCorrectionAudit.cosine, successiveLeftAudit.cosine, successiveRightAudit.cosine).filter { it.valid }.forEach {
-                check(it.passed == true) { "Inter-restart orthogonality invariant failed: ${it.value}" }
+            val invariantAudits = listOf(
+                "previousLeftCorrectionResidualCosine" to previousCorrectionAudit.cosine,
+                "successiveLeftCorrectionCosine" to successiveLeftAudit.cosine,
+                "successiveRightCorrectionCosine" to successiveRightAudit.cosine
+            )
+            val failedInvariants = invariantAudits.filter { (_, audit) -> !audit.valid || audit.passed != true }
+            check(failedInvariants.isEmpty()) {
+                "Inter-restart orthogonality invariant failure; " +
+                    invariantAudits.joinToString("; ") { (name, audit) ->
+                        scalarAuditDiagnostic(name, audit)
+                    }
             }
             history += ThickRestartIteration(restart, rightBasis.size, weakest, appended, expansionTrace, tracking, frozenAudit, basisCheckpointAudits, overlapAudit, relativeChange)
             previousRawWeakestLeftResidual = currentRawWeakestLeftResidual.copyOf()
