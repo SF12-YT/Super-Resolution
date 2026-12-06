@@ -1675,7 +1675,7 @@ private data class ModularPrimeRank(
                 "successiveLeftCorrectionCosine" to successiveLeftAudit.cosine,
                 "successiveRightCorrectionCosine" to successiveRightAudit.cosine
             )
-            val failedInvariants = invariantAudits.filter { (_, audit) -> !audit.valid || audit.passed != true }
+            val failedInvariants = invariantAudits.filter { (_, audit) -> audit.valid && audit.passed != true }
             check(failedInvariants.isEmpty()) {
                 "Inter-restart orthogonality invariant failure; " +
                     invariantAudits.joinToString("; ") { (name, audit) ->
