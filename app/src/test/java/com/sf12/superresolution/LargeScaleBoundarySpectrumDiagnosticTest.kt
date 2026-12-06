@@ -840,6 +840,7 @@ private data class ModularPrimeRank(
         val signLockPivotIndex: Int, val signLockApplied: Boolean,
         val reconstructionResidualFrobenius: Double,
         val pairedRightImageNorm: Double, val pairedRightGuardNorm: Double,
+        val rightReferenceAboveSignalFloor: Boolean, val pairedRightPhaseAlignment: Double?,
         val pairedRightDimensionVerified: Boolean, val pairedRightDegenerateNorm: Boolean,
         val pairedRightReference: DoubleArray?
     )
@@ -938,7 +939,11 @@ private data class ModularPrimeRank(
     }
 
     /** Joint SVD of raw paired residual columns; innovation columns are excluded. */
-    private fun jointResidualSvdReference(leftColumns: List<DoubleArray>, rightColumns: List<DoubleArray>): JointResidualSvdReference {
+    private fun jointResidualSvdReference(
+        leftColumns: List<DoubleArray>,
+        rightColumns: List<DoubleArray>,
+        rightSignalNormFloor: Double
+    ): JointResidualSvdReference {
         require(leftColumns.isNotEmpty() && rightColumns.isNotEmpty())
         val leftRows = leftColumns.first().size
         val rightRows = rightColumns.first().size
@@ -996,7 +1001,13 @@ private data class ModularPrimeRank(
         for (column in rightColumns) for (value in column) rightFrobeniusSquared += value * value
         val rightGuardNorm = 10.0 * epsilon * max(rightRows, pairCount).toDouble() * sqrt(rightFrobeniusSquared)
         val rightDegenerate = !(rightImageNorm > rightGuardNorm && rightImageNorm.isFinite())
+        val rightAboveSignalFloor = rightImageNorm > rightSignalNormFloor && rightImageNorm.isFinite()
         val pairedRight = if (rightDegenerate) null else scale(rightImage, 1.0 / rightImageNorm)
+        // Positive alignment confirms that the normalized reference preserves
+        // the sign of R*c_shared; no independent right-side sign lock is applied.
+        val pairedRightPhaseAlignment = pairedRight?.let {
+            dot(it, rightImage) / rightImageNorm
+        }
         return JointResidualSvdReference(
             svdConverged = svd.converged, svdSweeps = svd.sweeps,
             leadingSingularValue = sigma1, secondSingularValue = sigma2, leadingSingularValueGap = gap,
@@ -1004,7 +1015,9 @@ private data class ModularPrimeRank(
             dominantModeUnique = dominantModeUnique, leftReference = leftReference,
             sharedCoefficients = coefficients, signLockPivotIndex = pivotIndex, signLockApplied = signLockApplied,
             reconstructionResidualFrobenius = sqrt(reconstructionSquared), pairedRightImageNorm = rightImageNorm,
-            pairedRightGuardNorm = rightGuardNorm, pairedRightDimensionVerified = pairedRightDimensionVerified,
+            pairedRightGuardNorm = rightGuardNorm, rightReferenceAboveSignalFloor = rightAboveSignalFloor,
+            pairedRightPhaseAlignment = pairedRightPhaseAlignment,
+            pairedRightDimensionVerified = pairedRightDimensionVerified,
             pairedRightDegenerateNorm = rightDegenerate, pairedRightReference = pairedRight
         )
     }
@@ -1092,7 +1105,9 @@ private data class ModularPrimeRank(
 
         val leftGram = gram(leftInnovations)
         val rightGram = gram(rightInnovations)
-        val jointReference = jointResidualSvdReference(leftResidualColumns, rightResidualColumns)
+        val jointReference = jointResidualSvdReference(
+            leftResidualColumns, rightResidualColumns, correlationNormFloor
+        )
         val leftCorrelation = correlations(leftGram, leftInnovations)
         val rightCorrelation = correlations(rightGram, rightInnovations)
         // Matrix orientation is explicit: each list entry is one column.
@@ -3203,7 +3218,7 @@ private fun jgolubKahan(d: GolubKahanDiagnostic): String {
             val joint = frozenAudit.jointResidualSvdReference
             val pairedRight = joint.pairedRightReference?.let { jarr(it.asIterable()) } ?: "null"
             val change = step.maximumRelativeChangeFromPreviousRestart?.let { jnum(it) } ?: "null"
-            """{"restart":${step.restart},"projectedDimension":${step.projectedDimension},"appendedCorrectionPairs":${step.appendedCorrectionPairs},"maximumRelativeChangeFromPreviousRestart":$change,"frozenBasisInnovation":{"basisDefinition":"each residual independently reorthogonalized against immutable copies of the same retained 12 left/right Ritz vectors; no residual correction is appended during this pass","correlationNormFloor":${jnum(frozenAudit.correlationNormFloor)},"maximumFrozenLeftProjectionLeakage":${jnum(frozenAudit.maximumFrozenLeftProjectionLeakage)},"maximumFrozenRightProjectionLeakage":${jnum(frozenAudit.maximumFrozenRightProjectionLeakage)},"columnAlignmentVerified":${frozenAudit.columnAlignmentVerified},"jointResidualSvdReference":{"svdConverged":${joint.svdConverged},"svdSweeps":${joint.svdSweeps},"leadingSingularValue":${jnum(joint.leadingSingularValue)},"secondSingularValue":${joint.secondSingularValue?.let { jnum(it) } ?: "null"},"leadingSingularValueGap":${joint.leadingSingularValueGap?.let { jnum(it) } ?: "null"},"leadingModeExplainedEnergyShare":${jnum(joint.leadingModeExplainedEnergyShare)},"uniquenessTolerance":${jnum(joint.uniquenessTolerance)},"dominantModeUnique":${joint.dominantModeUnique},"leftReference":${jarr(joint.leftReference.asIterable())},"sharedCoefficients":${jarr(joint.sharedCoefficients.asIterable())},"signLockPivotIndex":${joint.signLockPivotIndex},"signLockApplied":${joint.signLockApplied},"reconstructionResidualFrobenius":${jnum(joint.reconstructionResidualFrobenius)},"pairedRightImageNorm":${jnum(joint.pairedRightImageNorm)},"pairedRightGuardNorm":${jnum(joint.pairedRightGuardNorm)},"pairedRightDimensionVerified":${joint.pairedRightDimensionVerified},"pairedRightDegenerateNorm":${joint.pairedRightDegenerateNorm},"pairedRightReference":$pairedRight},"pairs":$frozenPairs,"leftResidualGramMatrix":${jmatrix(frozenAudit.leftResidualGramMatrix)},"leftResidualNormalizedCorrelationMatrix":${jmatrix(frozenAudit.leftResidualCorrelationMatrix)},"leftMaximumAbsoluteOffDiagonalCorrelation":${jnum(frozenAudit.leftMaximumAbsoluteOffDiagonalCorrelation)},"rightResidualGramMatrix":${jmatrix(frozenAudit.rightResidualGramMatrix)},"rightResidualNormalizedCorrelationMatrix":${jmatrix(frozenAudit.rightResidualCorrelationMatrix)},"rightMaximumAbsoluteOffDiagonalCorrelation":${jnum(frozenAudit.rightMaximumAbsoluteOffDiagonalCorrelation)}},"sequentialCorrectionExpansionTrace":$expansionTrace,"smallestRitzPairs":$pairs}"""
+            """{"restart":${step.restart},"projectedDimension":${step.projectedDimension},"appendedCorrectionPairs":${step.appendedCorrectionPairs},"maximumRelativeChangeFromPreviousRestart":$change,"frozenBasisInnovation":{"basisDefinition":"each residual independently reorthogonalized against immutable copies of the same retained 12 left/right Ritz vectors; no residual correction is appended during this pass","correlationNormFloor":${jnum(frozenAudit.correlationNormFloor)},"maximumFrozenLeftProjectionLeakage":${jnum(frozenAudit.maximumFrozenLeftProjectionLeakage)},"maximumFrozenRightProjectionLeakage":${jnum(frozenAudit.maximumFrozenRightProjectionLeakage)},"columnAlignmentVerified":${frozenAudit.columnAlignmentVerified},"jointResidualSvdReference":{"svdConverged":${joint.svdConverged},"svdSweeps":${joint.svdSweeps},"leadingSingularValue":${jnum(joint.leadingSingularValue)},"secondSingularValue":${joint.secondSingularValue?.let { jnum(it) } ?: "null"},"leadingSingularValueGap":${joint.leadingSingularValueGap?.let { jnum(it) } ?: "null"},"leadingModeExplainedEnergyShare":${jnum(joint.leadingModeExplainedEnergyShare)},"uniquenessTolerance":${jnum(joint.uniquenessTolerance)},"dominantModeUnique":${joint.dominantModeUnique},"leftReference":${jarr(joint.leftReference.asIterable())},"sharedCoefficients":${jarr(joint.sharedCoefficients.asIterable())},"signLockPivotIndex":${joint.signLockPivotIndex},"signLockApplied":${joint.signLockApplied},"reconstructionResidualFrobenius":${jnum(joint.reconstructionResidualFrobenius)},"pairedRightImageNorm":${jnum(joint.pairedRightImageNorm)},"pairedRightGuardNorm":${jnum(joint.pairedRightGuardNorm)},"rightReferenceAboveSignalFloor":${joint.rightReferenceAboveSignalFloor},"pairedRightPhaseAlignment":${joint.pairedRightPhaseAlignment?.let { jnum(it) } ?: "null"},"pairedRightDimensionVerified":${joint.pairedRightDimensionVerified},"pairedRightDegenerateNorm":${joint.pairedRightDegenerateNorm},"pairedRightReference":$pairedRight},"pairs":$frozenPairs,"leftResidualGramMatrix":${jmatrix(frozenAudit.leftResidualGramMatrix)},"leftResidualNormalizedCorrelationMatrix":${jmatrix(frozenAudit.leftResidualCorrelationMatrix)},"leftMaximumAbsoluteOffDiagonalCorrelation":${jnum(frozenAudit.leftMaximumAbsoluteOffDiagonalCorrelation)},"rightResidualGramMatrix":${jmatrix(frozenAudit.rightResidualGramMatrix)},"rightResidualNormalizedCorrelationMatrix":${jmatrix(frozenAudit.rightResidualCorrelationMatrix)},"rightMaximumAbsoluteOffDiagonalCorrelation":${jnum(frozenAudit.rightMaximumAbsoluteOffDiagonalCorrelation)}},"sequentialCorrectionExpansionTrace":$expansionTrace,"smallestRitzPairs":$pairs}"""
         }
         return """{"rows":${d.rows},"columns":${d.columns},"startingSeed":${d.startingSeed},"requestedInitialKrylovPairs":${d.requestedInitialKrylovPairs},"actualInitialKrylovPairs":${d.actualInitialKrylovPairs},"requestedRestarts":${d.requestedRestarts},"actualRestarts":${d.actualRestarts},"retainedRitzPairs":${d.retainedRitzPairs},"maximumBasisOrthogonalityLeakage":${jnum(d.maximumBasisOrthogonalityLeakage)},"initialCompatibleLeftVectorNorm":${jnum(d.initialCompatibleLeftVectorNorm)},"rowSpacePreservedByConstruction":${d.rowSpacePreservedByConstruction},"initialization":"u0=normalize(A_C z); v1=normalize(A_C^T u0), u0 in range(A_C)","rightSpaceInvariant":"right vectors are A_C^T images or row-space combinations and A_C^T residuals; no numerical nullspace projector is assembled","method":"THICK_RESTARTED_TWO_SIDED_RESIDUAL_EXPANSION_WITH_FROZEN_BASIS_GRAM_AUDIT","operatorApplication":"direct A_C and A_C^T; no global A_C^T A_C formation","relativeResidualTolerance":${d.relativeResidualTolerance},"relativeStabilityTolerance":${d.relativeStabilityTolerance},"weakestRitzPairsConverged":${d.weakestRitzPairsConverged},"stableAcrossLastRestarts":${d.stableAcrossLastRestarts},"iterations":$history,"interpretation":"Frozen-basis innovation is measured independently for each retained pair against the same immutable retained bases before sequential corrections; Gram and normalized-correlation matrices show dependence among these innovations. Sequential expansion is reported separately. Correlations for innovations below correlationNormFloor are null. Existing two-sided residual and cross-restart stability gates are unchanged; no smallest-nonzero singular value is inferred unless both gates pass."}"""
     }
@@ -3424,10 +3439,17 @@ private fun jcombined54(d: Combined54Check): String {
                 val joint = step.frozenBasisInnovationAudit.jointResidualSvdReference
                 joint.pairedRightDimensionVerified &&
                     joint.pairedRightImageNorm.isFinite() && joint.pairedRightGuardNorm.isFinite() &&
-                    if (joint.pairedRightDegenerateNorm) joint.pairedRightReference == null
-                    else joint.pairedRightReference != null &&
-                        joint.pairedRightReference.size == N &&
-                        abs(norm(joint.pairedRightReference) - 1.0) < 1e-8
+                    joint.rightReferenceAboveSignalFloor ==
+                        (joint.pairedRightImageNorm > step.frozenBasisInnovationAudit.correlationNormFloor) &&
+                    if (joint.pairedRightDegenerateNorm) {
+                        joint.pairedRightReference == null && joint.pairedRightPhaseAlignment == null
+                    } else {
+                        joint.pairedRightReference != null &&
+                            joint.pairedRightReference.size == N &&
+                            abs(norm(joint.pairedRightReference) - 1.0) < 1e-8 &&
+                            joint.pairedRightPhaseAlignment != null &&
+                            abs(joint.pairedRightPhaseAlignment - 1.0) < 1e-8
+                    }
             })
         assertTrue("C frozen-basis matrices must be 12 by 12",
             cThickRestartedGolubKahan.iterations.all { step ->
