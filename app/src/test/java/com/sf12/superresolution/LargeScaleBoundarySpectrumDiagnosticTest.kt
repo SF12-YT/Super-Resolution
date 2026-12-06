@@ -122,7 +122,31 @@ class LargeScaleBoundarySpectrumDiagnosticTest {
         val leftResidualOrthogonalizedPreviousRawWeakestLeftResidualOutsideRestartedLeftCosine: Double?,
         val candidateLeftNorm: Double?,
         val candidateLeftOrthogonalizedResidualDirectionCosine: Double?,
-        val candidateLeftNormalizationScale: Double?
+        val candidateLeftNormalizationScale: Double?,
+        val rightProjectionBasisValid: Boolean?,
+        val rightProjectionBasisSize: Int?,
+        val rightPreviousCorrectionParallelNorm: Double?,
+        val rightPreviousCorrectionPerpendicularNorm: Double?,
+        val rightPreviousCorrectionPerpendicularEnergyFraction: Double?,
+        val rightCandidateParallelNorm: Double?,
+        val rightCandidatePerpendicularNorm: Double?,
+        val rightCandidatePerpendicularEnergyFraction: Double?,
+        val vParallelDotCPerp: Double?,
+        val vPerpDotCPerp: Double?,
+        val vPrevDotCPerp: Double?,
+        val vParallelDotCPerpCosine: Double?,
+        val vPerpDotCPerpCosine: Double?,
+        val vPrevDotCPerpCosine: Double?,
+        val rightPreviousCorrectionProjectionReconstructionError: Double?,
+        val rightCandidateProjectionReconstructionError: Double?,
+        val rightCandidateRawAdjointDirectionCosine: Double?,
+        val rightCandidateRawAdjointNormRatio: Double?,
+        val rightCandidateExpectedNormRatioFromLeftNormalization: Double?,
+        val rightCandidateRawAdjointNormRatioRelativeError: Double?,
+        val rightCandidatePerpVsActualPostMgsNorm: Double?,
+        val rightCandidatePerpVsActualPostMgsDirectionCosine: Double?,
+        val rightActualPostMgsReplayError: Double?,
+        val rightActualPostMgsPreviousCorrectionCosine: Double?
     )
     private fun invalidScalarAudit(normA: Double? = null, normB: Double? = null) =
         ScalarAudit(null, false, null, normA, normB)
@@ -1788,6 +1812,30 @@ private data class ModularPrimeRank(
             jsonDiagnosticNumberFields("candidateLeftNorm", context.candidateLeftNorm),
             jsonDiagnosticNumberFields("candidateLeftOrthogonalizedResidualDirectionCosine", context.candidateLeftOrthogonalizedResidualDirectionCosine),
             jsonDiagnosticNumberFields("candidateLeftNormalizationScale", context.candidateLeftNormalizationScale),
+            "\"rightProjectionBasisValid\":" + (context.rightProjectionBasisValid?.toString() ?: "null"),
+            "\"rightProjectionBasisSize\":" + (context.rightProjectionBasisSize?.toString() ?: "null"),
+            jsonDiagnosticNumberFields("rightPreviousCorrectionParallelNorm", context.rightPreviousCorrectionParallelNorm),
+            jsonDiagnosticNumberFields("rightPreviousCorrectionPerpendicularNorm", context.rightPreviousCorrectionPerpendicularNorm),
+            jsonDiagnosticNumberFields("rightPreviousCorrectionPerpendicularEnergyFraction", context.rightPreviousCorrectionPerpendicularEnergyFraction),
+            jsonDiagnosticNumberFields("rightCandidateParallelNorm", context.rightCandidateParallelNorm),
+            jsonDiagnosticNumberFields("rightCandidatePerpendicularNorm", context.rightCandidatePerpendicularNorm),
+            jsonDiagnosticNumberFields("rightCandidatePerpendicularEnergyFraction", context.rightCandidatePerpendicularEnergyFraction),
+            jsonDiagnosticNumberFields("vParallelDotCPerp", context.vParallelDotCPerp),
+            jsonDiagnosticNumberFields("vPerpDotCPerp", context.vPerpDotCPerp),
+            jsonDiagnosticNumberFields("vPrevDotCPerp", context.vPrevDotCPerp),
+            jsonDiagnosticNumberFields("vParallelDotCPerpCosine", context.vParallelDotCPerpCosine),
+            jsonDiagnosticNumberFields("vPerpDotCPerpCosine", context.vPerpDotCPerpCosine),
+            jsonDiagnosticNumberFields("vPrevDotCPerpCosine", context.vPrevDotCPerpCosine),
+            jsonDiagnosticNumberFields("rightPreviousCorrectionProjectionReconstructionError", context.rightPreviousCorrectionProjectionReconstructionError),
+            jsonDiagnosticNumberFields("rightCandidateProjectionReconstructionError", context.rightCandidateProjectionReconstructionError),
+            jsonDiagnosticNumberFields("rightCandidateRawAdjointDirectionCosine", context.rightCandidateRawAdjointDirectionCosine),
+            jsonDiagnosticNumberFields("rightCandidateRawAdjointNormRatio", context.rightCandidateRawAdjointNormRatio),
+            jsonDiagnosticNumberFields("rightCandidateExpectedNormRatioFromLeftNormalization", context.rightCandidateExpectedNormRatioFromLeftNormalization),
+            jsonDiagnosticNumberFields("rightCandidateRawAdjointNormRatioRelativeError", context.rightCandidateRawAdjointNormRatioRelativeError),
+            jsonDiagnosticNumberFields("rightCandidatePerpVsActualPostMgsNorm", context.rightCandidatePerpVsActualPostMgsNorm),
+            jsonDiagnosticNumberFields("rightCandidatePerpVsActualPostMgsDirectionCosine", context.rightCandidatePerpVsActualPostMgsDirectionCosine),
+            jsonDiagnosticNumberFields("rightActualPostMgsReplayError", context.rightActualPostMgsReplayError),
+            jsonDiagnosticNumberFields("rightActualPostMgsPreviousCorrectionCosine", context.rightActualPostMgsPreviousCorrectionCosine),
         ).joinToString(",")
         val report = diagnosticReportFile()
         report.parentFile?.mkdirs()
@@ -1955,6 +2003,32 @@ private data class ModularPrimeRank(
             var weakestCandidateLeftNorm: Double? = null
             var weakestCandidateLeftOrthogonalizedResidualDirectionCosine: Double? = null
             var weakestCandidateLeftNormalizationScale: Double? = null
+            var weakestRightProjectionBasisValid: Boolean? = null
+            var weakestRightProjectionBasisSize: Int? = null
+            var weakestRightPreviousCorrectionParallelNorm: Double? = null
+            var weakestRightPreviousCorrectionPerpendicularNorm: Double? = null
+            var weakestRightPreviousCorrectionPerpendicularEnergyFraction: Double? = null
+            var weakestRightCandidateParallelNorm: Double? = null
+            var weakestRightCandidatePerpendicularNorm: Double? = null
+            var weakestRightCandidatePerpendicularEnergyFraction: Double? = null
+            var weakestVParallelDotCPerp: Double? = null
+            var weakestVPerpDotCPerp: Double? = null
+            var weakestVPrevDotCPerp: Double? = null
+            var weakestVParallelDotCPerpCosine: Double? = null
+            var weakestVPerpDotCPerpCosine: Double? = null
+            var weakestVPrevDotCPerpCosine: Double? = null
+            var weakestRightPreviousCorrectionProjectionReconstructionError: Double? = null
+            var weakestRightCandidateProjectionReconstructionError: Double? = null
+            var weakestRightCandidateRawAdjointDirectionCosine: Double? = null
+            var weakestRightCandidateRawAdjointNormRatio: Double? = null
+            var weakestRightCandidateExpectedNormRatioFromLeftNormalization: Double? = null
+            var weakestRightCandidateRawAdjointNormRatioRelativeError: Double? = null
+            var weakestRightCandidatePerpVsActualPostMgsNorm: Double? = null
+            var weakestRightCandidatePerpVsActualPostMgsDirectionCosine: Double? = null
+            var weakestRightActualPostMgsReplayError: Double? = null
+            var weakestRightActualPostMgsPreviousCorrectionCosine: Double? = null
+            var weakestRightProjectionCandidatePerp: DoubleArray? = null
+            var weakestRightProjectionCandidateBeforeMgs: DoubleArray? = null
             for ((retainedIndex, pair) in retained.withIndex()) {
                 val sigma = pair.check.singularValueRitz
                 val rLeft = sparseMeasurementApply(rows, pair.rightVector)
@@ -2055,6 +2129,75 @@ private data class ModularPrimeRank(
                         val previousRightCorrectionNorm = stableDiagnosticNorm(previousCorrection)
                         val rawAdjointImage = sparseMeasurementAdjoint(rows, rLRaw, columnCount)
                         val rawAdjointImageNorm = stableDiagnosticNorm(rawAdjointImage)
+                        val candidateRightBeforeMgs = candidateRight.copyOf()
+                        val candidateRightBeforeMgsNorm = stableDiagnosticNorm(candidateRightBeforeMgs)
+                        val candidateRightRawAdjointNormRatio =
+                            if (rawAdjointImageNorm != null && rawAdjointImageNorm > 0.0 &&
+                                candidateRightBeforeMgsNorm != null && candidateRightBeforeMgsNorm.isFinite())
+                                candidateRightBeforeMgsNorm / rawAdjointImageNorm else null
+                        val expectedCandidateRightRawAdjointNormRatio = 1.0 / nl
+                        weakestRightCandidateRawAdjointDirectionCosine =
+                            stableDiagnosticCosine(candidateRightBeforeMgs, rawAdjointImage)
+                        weakestRightCandidateRawAdjointNormRatio = candidateRightRawAdjointNormRatio
+                        weakestRightCandidateExpectedNormRatioFromLeftNormalization =
+                            expectedCandidateRightRawAdjointNormRatio
+                        weakestRightCandidateRawAdjointNormRatioRelativeError =
+                            candidateRightRawAdjointNormRatio?.let { ratio ->
+                                if (expectedCandidateRightRawAdjointNormRatio.isFinite() &&
+                                    expectedCandidateRightRawAdjointNormRatio > 0.0)
+                                    abs(ratio / expectedCandidateRightRawAdjointNormRatio - 1.0) else null
+                            }
+                        val projectionBasis = cleanedProjectionBasisByTwoPassMgs(restartedRight)
+                        weakestRightProjectionBasisValid = projectionBasis != null
+                        weakestRightProjectionBasisSize = projectionBasis?.size
+                        if (projectionBasis != null && previousCorrection.size == columnCount) {
+                            val vParallel = DoubleArray(columnCount)
+                            val cParallel = DoubleArray(columnCount)
+                            for (basisVector in projectionBasis) {
+                                axpy(vParallel, dot(basisVector, previousCorrection), basisVector)
+                                axpy(cParallel, dot(basisVector, candidateRightBeforeMgs), basisVector)
+                            }
+                            val vPerp = DoubleArray(columnCount) { previousCorrection[it] - vParallel[it] }
+                            val cPerp = DoubleArray(columnCount) { candidateRightBeforeMgs[it] - cParallel[it] }
+                            val vNorm = stableDiagnosticNorm(previousCorrection)
+                            val vParallelNorm = stableDiagnosticNorm(vParallel)
+                            val vPerpNorm = stableDiagnosticNorm(vPerp)
+                            val cNorm = stableDiagnosticNorm(candidateRightBeforeMgs)
+                            val cParallelNorm = stableDiagnosticNorm(cParallel)
+                            val cPerpNorm = stableDiagnosticNorm(cPerp)
+                            val vEnergy = vNorm?.let { it * it }
+                            val vPerpEnergy = vPerpNorm?.let { it * it }
+                            val cEnergy = cNorm?.let { it * it }
+                            val cPerpEnergy = cPerpNorm?.let { it * it }
+                            weakestRightPreviousCorrectionParallelNorm = vParallelNorm
+                            weakestRightPreviousCorrectionPerpendicularNorm = vPerpNorm
+                            weakestRightPreviousCorrectionPerpendicularEnergyFraction =
+                                if (vEnergy != null && vPerpEnergy != null && vEnergy > 0.0)
+                                    vPerpEnergy / vEnergy else null
+                            weakestRightCandidateParallelNorm = cParallelNorm
+                            weakestRightCandidatePerpendicularNorm = cPerpNorm
+                            weakestRightCandidatePerpendicularEnergyFraction =
+                                if (cEnergy != null && cPerpEnergy != null && cEnergy > 0.0)
+                                    cPerpEnergy / cEnergy else null
+                            weakestVParallelDotCPerp = dot(vParallel, cPerp)
+                            weakestVPerpDotCPerp = dot(vPerp, cPerp)
+                            weakestVPrevDotCPerp = dot(previousCorrection, cPerp)
+                            weakestVParallelDotCPerpCosine = stableDiagnosticCosine(vParallel, cPerp)
+                            weakestVPerpDotCPerpCosine = stableDiagnosticCosine(vPerp, cPerp)
+                            weakestVPrevDotCPerpCosine = stableDiagnosticCosine(previousCorrection, cPerp)
+                            val vReconstructed = DoubleArray(columnCount) {
+                                previousCorrection[it] - (vParallel[it] + vPerp[it])
+                            }
+                            val cReconstructed = DoubleArray(columnCount) {
+                                candidateRightBeforeMgs[it] - (cParallel[it] + cPerp[it])
+                            }
+                            weakestRightPreviousCorrectionProjectionReconstructionError =
+                                stableDiagnosticNorm(vReconstructed)
+                            weakestRightCandidateProjectionReconstructionError =
+                                stableDiagnosticNorm(cReconstructed)
+                            weakestRightProjectionCandidatePerp = cPerp
+                            weakestRightProjectionCandidateBeforeMgs = candidateRightBeforeMgs
+                        }
                         val postMgsAdjointImage = sparseMeasurementAdjoint(rows, rLPerp, columnCount)
                         val postMgsAdjointImageNorm = stableDiagnosticNorm(postMgsAdjointImage)
                         val rawRatio = safeCosineDenominatorRatioR(
@@ -2121,6 +2264,26 @@ private data class ModularPrimeRank(
                     if (retainedIndex == 0) {
                         weakestFallbackPostMgsPreviousCorrectionCosine =
                             stableDiagnosticCosine(previousAcceptedRightCorrection, candidateRight)
+                        weakestRightActualPostMgsPreviousCorrectionCosine =
+                            stableDiagnosticCosine(previousAcceptedRightCorrection, candidateRight)
+                        val replayedPostMgs = weakestRightProjectionCandidateBeforeMgs?.copyOf()
+                        if (replayedPostMgs != null) {
+                            reorthogonalize(replayedPostMgs, restartedRight)
+                            val replayDifference = DoubleArray(candidateRight.size) {
+                                candidateRight[it] - replayedPostMgs[it]
+                            }
+                            weakestRightActualPostMgsReplayError = stableDiagnosticNorm(replayDifference)
+                        }
+                        val projectedCandidatePerp = weakestRightProjectionCandidatePerp
+                        if (projectedCandidatePerp != null) {
+                            val projectionDifference = DoubleArray(candidateRight.size) {
+                                projectedCandidatePerp[it] - candidateRight[it]
+                            }
+                            weakestRightCandidatePerpVsActualPostMgsNorm =
+                                stableDiagnosticNorm(projectionDifference)
+                            weakestRightCandidatePerpVsActualPostMgsDirectionCosine =
+                                stableDiagnosticCosine(projectedCandidatePerp, candidateRight)
+                        }
                     }
                     maximumLeakage = max(maximumLeakage, pairedLeakage)
                     val candidateRightNorm = norm(candidateRight)
@@ -2255,6 +2418,30 @@ private data class ModularPrimeRank(
                     candidateLeftNorm = weakestCandidateLeftNorm,
                     candidateLeftOrthogonalizedResidualDirectionCosine = weakestCandidateLeftOrthogonalizedResidualDirectionCosine,
                     candidateLeftNormalizationScale = weakestCandidateLeftNormalizationScale,
+                    rightProjectionBasisValid = weakestRightProjectionBasisValid,
+                    rightProjectionBasisSize = weakestRightProjectionBasisSize,
+                    rightPreviousCorrectionParallelNorm = weakestRightPreviousCorrectionParallelNorm,
+                    rightPreviousCorrectionPerpendicularNorm = weakestRightPreviousCorrectionPerpendicularNorm,
+                    rightPreviousCorrectionPerpendicularEnergyFraction = weakestRightPreviousCorrectionPerpendicularEnergyFraction,
+                    rightCandidateParallelNorm = weakestRightCandidateParallelNorm,
+                    rightCandidatePerpendicularNorm = weakestRightCandidatePerpendicularNorm,
+                    rightCandidatePerpendicularEnergyFraction = weakestRightCandidatePerpendicularEnergyFraction,
+                    vParallelDotCPerp = weakestVParallelDotCPerp,
+                    vPerpDotCPerp = weakestVPerpDotCPerp,
+                    vPrevDotCPerp = weakestVPrevDotCPerp,
+                    vParallelDotCPerpCosine = weakestVParallelDotCPerpCosine,
+                    vPerpDotCPerpCosine = weakestVPerpDotCPerpCosine,
+                    vPrevDotCPerpCosine = weakestVPrevDotCPerpCosine,
+                    rightPreviousCorrectionProjectionReconstructionError = weakestRightPreviousCorrectionProjectionReconstructionError,
+                    rightCandidateProjectionReconstructionError = weakestRightCandidateProjectionReconstructionError,
+                    rightCandidateRawAdjointDirectionCosine = weakestRightCandidateRawAdjointDirectionCosine,
+                    rightCandidateRawAdjointNormRatio = weakestRightCandidateRawAdjointNormRatio,
+                    rightCandidateExpectedNormRatioFromLeftNormalization = weakestRightCandidateExpectedNormRatioFromLeftNormalization,
+                    rightCandidateRawAdjointNormRatioRelativeError = weakestRightCandidateRawAdjointNormRatioRelativeError,
+                    rightCandidatePerpVsActualPostMgsNorm = weakestRightCandidatePerpVsActualPostMgsNorm,
+                    rightCandidatePerpVsActualPostMgsDirectionCosine = weakestRightCandidatePerpVsActualPostMgsDirectionCosine,
+                    rightActualPostMgsReplayError = weakestRightActualPostMgsReplayError,
+                    rightActualPostMgsPreviousCorrectionCosine = weakestRightActualPostMgsPreviousCorrectionCosine,
                 )
                 try {
                     writeInterRestartInvariantFailureReport(invariantAudits, failureMessage, failureContext)
