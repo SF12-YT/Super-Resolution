@@ -97,7 +97,32 @@ class LargeScaleBoundarySpectrumDiagnosticTest {
         val previousCorrectionPairingValid: Boolean?,
         val previousCorrectionDimensionMatches: Boolean?,
         val rightBasisPreOrthogonalityDefectFrobenius: Double?,
-        val rightBasisPostOrthogonalityDefectFrobenius: Double?
+        val rightBasisPostOrthogonalityDefectFrobenius: Double?,
+        val forwardPreviousCorrectionNorm: Double?,
+        val leftResidualNorm: Double?,
+        val previousRightCorrectionNorm: Double?,
+        val adjointImageNorm: Double?,
+        val cosineDenominatorRatioR: Double?,
+        val cosineDenominatorRatioRInvalidReason: String?,
+        val rawForwardLeftResidualCosine: Double?,
+        val rawAdjointImagePreviousCorrectionCosine: Double?,
+        val postMgsLeftResidualNorm: Double?,
+        val postMgsAdjointImageNorm: Double?,
+        val postMgsCosineDenominatorRatioR: Double?,
+        val leftResidualRemovedNorm: Double?,
+        val leftResidualOrthogonalizedNorm: Double?,
+        val leftResidualRemovedEnergyFraction: Double?,
+        val leftResidualOrthogonalizedEnergyFraction: Double?,
+        val leftResidualDecompositionReconstructionError: Double?,
+        val leftResidualRawRestartedLeftProjectionNormFraction: Double?,
+        val leftResidualRawMaximumRestartedLeftCosine: Double?,
+        val leftResidualRawPreviousAcceptedLeftCorrectionCosine: Double?,
+        val leftResidualRawPreviousRawWeakestLeftResidualCosine: Double?,
+        val leftResidualOrthogonalizedPreviousAcceptedLeftCorrectionOutsideRestartedLeftCosine: Double?,
+        val leftResidualOrthogonalizedPreviousRawWeakestLeftResidualOutsideRestartedLeftCosine: Double?,
+        val candidateLeftNorm: Double?,
+        val candidateLeftOrthogonalizedResidualDirectionCosine: Double?,
+        val candidateLeftNormalizationScale: Double?
     )
     private fun invalidScalarAudit(normA: Double? = null, normB: Double? = null) =
         ScalarAudit(null, false, null, normA, normB)
@@ -923,6 +948,26 @@ private data class ModularPrimeRank(
         return result
     }
 
+    private fun safeCosineDenominatorRatioR(
+        forwardPreviousCorrectionNorm: Double?,
+        leftResidualNorm: Double?,
+        previousRightCorrectionNorm: Double?,
+        adjointImageNorm: Double?
+    ): Double? {
+        val values = listOf(
+            forwardPreviousCorrectionNorm, leftResidualNorm,
+            previousRightCorrectionNorm, adjointImageNorm
+        )
+        if (values.any { it == null || !it.isFinite() || it < 0.0 }) return null
+        val rightNorm = previousRightCorrectionNorm ?: return null
+        val adjointNorm = adjointImageNorm ?: return null
+        if (rightNorm == 0.0 || adjointNorm == 0.0) return null
+        val denominator = rightNorm * adjointNorm
+        if (!denominator.isFinite() || denominator < java.lang.Double.MIN_NORMAL) return null
+        val numerator = (forwardPreviousCorrectionNorm ?: return null) *
+            (leftResidualNorm ?: return null)
+        return numerator / denominator
+    }
     /**
      * Scale-independent diagnostic cosine. Unlike vectorPairAudit, this does not
      * apply the invariant's absolute norm floor to residual vectors.
@@ -1716,7 +1761,33 @@ private data class ModularPrimeRank(
             jsonDiagnosticNumberFields(
                 "rightBasisPostOrthogonalityDefectFrobenius",
                 context.rightBasisPostOrthogonalityDefectFrobenius
-            )
+            ),
+            jsonDiagnosticNumberFields("forwardPreviousCorrectionNorm", context.forwardPreviousCorrectionNorm),
+            jsonDiagnosticNumberFields("leftResidualNorm", context.leftResidualNorm),
+            jsonDiagnosticNumberFields("previousRightCorrectionNorm", context.previousRightCorrectionNorm),
+            jsonDiagnosticNumberFields("adjointImageNorm", context.adjointImageNorm),
+            jsonDiagnosticNumberFields("cosineDenominatorRatioR", context.cosineDenominatorRatioR),
+            "\"cosineDenominatorRatioRInvalidReason\":" +
+                (context.cosineDenominatorRatioRInvalidReason?.let { jsonDiagnosticString(it) } ?: "null"),
+            jsonDiagnosticNumberFields("rawForwardLeftResidualCosine", context.rawForwardLeftResidualCosine),
+            jsonDiagnosticNumberFields("rawAdjointImagePreviousCorrectionCosine", context.rawAdjointImagePreviousCorrectionCosine),
+            jsonDiagnosticNumberFields("postMgsLeftResidualNorm", context.postMgsLeftResidualNorm),
+            jsonDiagnosticNumberFields("postMgsAdjointImageNorm", context.postMgsAdjointImageNorm),
+            jsonDiagnosticNumberFields("postMgsCosineDenominatorRatioR", context.postMgsCosineDenominatorRatioR),
+            jsonDiagnosticNumberFields("leftResidualRemovedNorm", context.leftResidualRemovedNorm),
+            jsonDiagnosticNumberFields("leftResidualOrthogonalizedNorm", context.leftResidualOrthogonalizedNorm),
+            jsonDiagnosticNumberFields("leftResidualRemovedEnergyFraction", context.leftResidualRemovedEnergyFraction),
+            jsonDiagnosticNumberFields("leftResidualOrthogonalizedEnergyFraction", context.leftResidualOrthogonalizedEnergyFraction),
+            jsonDiagnosticNumberFields("leftResidualDecompositionReconstructionError", context.leftResidualDecompositionReconstructionError),
+            jsonDiagnosticNumberFields("leftResidualRawRestartedLeftProjectionNormFraction", context.leftResidualRawRestartedLeftProjectionNormFraction),
+            jsonDiagnosticNumberFields("leftResidualRawMaximumRestartedLeftCosine", context.leftResidualRawMaximumRestartedLeftCosine),
+            jsonDiagnosticNumberFields("leftResidualRawPreviousAcceptedLeftCorrectionCosine", context.leftResidualRawPreviousAcceptedLeftCorrectionCosine),
+            jsonDiagnosticNumberFields("leftResidualRawPreviousRawWeakestLeftResidualCosine", context.leftResidualRawPreviousRawWeakestLeftResidualCosine),
+            jsonDiagnosticNumberFields("leftResidualOrthogonalizedPreviousAcceptedLeftCorrectionOutsideRestartedLeftCosine", context.leftResidualOrthogonalizedPreviousAcceptedLeftCorrectionOutsideRestartedLeftCosine),
+            jsonDiagnosticNumberFields("leftResidualOrthogonalizedPreviousRawWeakestLeftResidualOutsideRestartedLeftCosine", context.leftResidualOrthogonalizedPreviousRawWeakestLeftResidualOutsideRestartedLeftCosine),
+            jsonDiagnosticNumberFields("candidateLeftNorm", context.candidateLeftNorm),
+            jsonDiagnosticNumberFields("candidateLeftOrthogonalizedResidualDirectionCosine", context.candidateLeftOrthogonalizedResidualDirectionCosine),
+            jsonDiagnosticNumberFields("candidateLeftNormalizationScale", context.candidateLeftNormalizationScale),
         ).joinToString(",")
         val report = diagnosticReportFile()
         report.parentFile?.mkdirs()
@@ -1859,6 +1930,31 @@ private data class ModularPrimeRank(
             var weakestFallbackAcceptedCorrectionPreviousCorrectionCosine: Double? = null
             var weakestPreviousCorrectionPairingValid: Boolean? = null
             var weakestPreviousCorrectionDimensionMatches: Boolean? = null
+            var weakestForwardPreviousCorrectionNorm: Double? = null
+            var weakestLeftResidualNorm: Double? = null
+            var weakestPreviousRightCorrectionNorm: Double? = null
+            var weakestAdjointImageNorm: Double? = null
+            var weakestCosineDenominatorRatioR: Double? = null
+            var weakestCosineDenominatorRatioRInvalidReason: String? = null
+            var weakestRawForwardLeftResidualCosine: Double? = null
+            var weakestRawAdjointImagePreviousCorrectionCosine: Double? = null
+            var weakestPostMgsLeftResidualNorm: Double? = null
+            var weakestPostMgsAdjointImageNorm: Double? = null
+            var weakestPostMgsCosineDenominatorRatioR: Double? = null
+            var weakestLeftResidualRemovedNorm: Double? = null
+            var weakestLeftResidualOrthogonalizedNorm: Double? = null
+            var weakestLeftResidualRemovedEnergyFraction: Double? = null
+            var weakestLeftResidualOrthogonalizedEnergyFraction: Double? = null
+            var weakestLeftResidualDecompositionReconstructionError: Double? = null
+            var weakestLeftResidualRawRestartedLeftProjectionNormFraction: Double? = null
+            var weakestLeftResidualRawMaximumRestartedLeftCosine: Double? = null
+            var weakestLeftResidualRawPreviousAcceptedLeftCorrectionCosine: Double? = null
+            var weakestLeftResidualRawPreviousRawWeakestLeftResidualCosine: Double? = null
+            var weakestLeftResidualOrthogonalizedPreviousAcceptedLeftCorrectionOutsideRestartedLeftCosine: Double? = null
+            var weakestLeftResidualOrthogonalizedPreviousRawWeakestLeftResidualOutsideRestartedLeftCosine: Double? = null
+            var weakestCandidateLeftNorm: Double? = null
+            var weakestCandidateLeftOrthogonalizedResidualDirectionCosine: Double? = null
+            var weakestCandidateLeftNormalizationScale: Double? = null
             for ((retainedIndex, pair) in retained.withIndex()) {
                 val sigma = pair.check.singularValueRitz
                 val rLeft = sparseMeasurementApply(rows, pair.rightVector)
@@ -1882,6 +1978,7 @@ private data class ModularPrimeRank(
                     weakestRawRightResidualPreviousCorrectionCosine =
                         stableDiagnosticCosine(previousAcceptedRightCorrection, rRight)
                 }
+                val rawLeftResidualForDiagnostics = if (retainedIndex == 0) rLeft.copyOf() else null
                 maximumLeakage = max(maximumLeakage, reorthogonalize(rLeft, restartedLeft))
                 maximumLeakage = max(maximumLeakage, reorthogonalize(rRight, restartedRight))
                 if (retainedIndex == 0) {
@@ -1928,6 +2025,83 @@ private data class ModularPrimeRank(
                         val previousCorrection = previousAcceptedRightCorrection
                         if (previousCorrection != null && previousCorrection.size == columnCount) {
                             val previousForwardImage = sparseMeasurementApply(rows, previousCorrection)
+                        val rLRaw = rawLeftResidualForDiagnostics ?: rLeft.copyOf()
+                        val rLPerp = rLeft.copyOf()
+                        val rLRemoved = DoubleArray(rLRaw.size) { rLRaw[it] - rLPerp[it] }
+                        val rLRawNorm = stableDiagnosticNorm(rLRaw)
+                        val rLRemovedNorm = stableDiagnosticNorm(rLRemoved)
+                        val rLPerpNorm = stableDiagnosticNorm(rLPerp)
+                        val rLReconstruction = DoubleArray(rLRaw.size) {
+                            rLRaw[it] - (rLRemoved[it] + rLPerp[it])
+                        }
+                        val rLReconstructionError = stableDiagnosticNorm(rLReconstruction)
+                        val removedEnergyFraction = if (rLRawNorm > 0.0 && rLRawNorm.isFinite())
+                            (rLRemovedNorm * rLRemovedNorm) / (rLRawNorm * rLRawNorm) else null
+                        val perpEnergyFraction = if (rLRawNorm > 0.0 && rLRawNorm.isFinite())
+                            (rLPerpNorm * rLPerpNorm) / (rLRawNorm * rLRawNorm) else null
+                        val rawRestartedLeftProjection = subspaceProjectionFraction(rLRaw, restartedLeft)
+                        val rawRestartedLeftCosines = restartedLeft.mapNotNull {
+                            stableDiagnosticCosine(rLRaw, it)?.let { value -> abs(value) }
+                        }
+                        val previousLeftCorrectionOutsideRestartedLeft =
+                            previousAcceptedLeftCorrection?.takeIf { it.size == rLPerp.size }?.copyOf()?.also {
+                                reorthogonalize(it, restartedLeft)
+                            }
+                        val previousRawLeftResidualOutsideRestartedLeft =
+                            previousRawWeakestLeftResidual?.takeIf { it.size == rLPerp.size }?.copyOf()?.also {
+                                reorthogonalize(it, restartedLeft)
+                            }
+                        val forwardPreviousCorrectionNorm = stableDiagnosticNorm(previousForwardImage)
+                        val previousRightCorrectionNorm = stableDiagnosticNorm(previousCorrection)
+                        val rawAdjointImage = sparseMeasurementAdjoint(rows, rLRaw, columnCount)
+                        val rawAdjointImageNorm = stableDiagnosticNorm(rawAdjointImage)
+                        val postMgsAdjointImage = sparseMeasurementAdjoint(rows, rLPerp, columnCount)
+                        val postMgsAdjointImageNorm = stableDiagnosticNorm(postMgsAdjointImage)
+                        val rawRatio = safeCosineDenominatorRatioR(
+                            forwardPreviousCorrectionNorm, rLRawNorm, previousRightCorrectionNorm, rawAdjointImageNorm
+                        )
+                        val postMgsRatio = safeCosineDenominatorRatioR(
+                            forwardPreviousCorrectionNorm, rLPerpNorm, previousRightCorrectionNorm, postMgsAdjointImageNorm
+                        )
+                        weakestForwardPreviousCorrectionNorm = forwardPreviousCorrectionNorm
+                        weakestLeftResidualNorm = rLRawNorm
+                        weakestPreviousRightCorrectionNorm = previousRightCorrectionNorm
+                        weakestAdjointImageNorm = rawAdjointImageNorm
+                        weakestCosineDenominatorRatioR = rawRatio
+                        weakestCosineDenominatorRatioRInvalidReason = when {
+                            listOf(forwardPreviousCorrectionNorm, rLRawNorm, previousRightCorrectionNorm, rawAdjointImageNorm)
+                                .any { it == null || !it.isFinite() } -> "missing_or_non_finite_norm"
+                            previousRightCorrectionNorm <= 0.0 || rawAdjointImageNorm <= 0.0 -> "zero_denominator_factor"
+                            !(previousRightCorrectionNorm * rawAdjointImageNorm).isFinite() ||
+                                previousRightCorrectionNorm * rawAdjointImageNorm < java.lang.Double.MIN_NORMAL ->
+                                "denominator_product_overflow_or_subnormal"
+                            else -> null
+                        }
+                        weakestRawForwardLeftResidualCosine = stableDiagnosticCosine(previousForwardImage, rLRaw)
+                        weakestRawAdjointImagePreviousCorrectionCosine =
+                            stableDiagnosticCosine(previousCorrection, rawAdjointImage)
+                        weakestPostMgsLeftResidualNorm = rLPerpNorm
+                        weakestPostMgsAdjointImageNorm = postMgsAdjointImageNorm
+                        weakestPostMgsCosineDenominatorRatioR = postMgsRatio
+                        weakestLeftResidualRemovedNorm = rLRemovedNorm
+                        weakestLeftResidualOrthogonalizedNorm = rLPerpNorm
+                        weakestLeftResidualRemovedEnergyFraction = removedEnergyFraction
+                        weakestLeftResidualOrthogonalizedEnergyFraction = perpEnergyFraction
+                        weakestLeftResidualDecompositionReconstructionError = rLReconstructionError
+                        weakestLeftResidualRawRestartedLeftProjectionNormFraction = rawRestartedLeftProjection
+                        weakestLeftResidualRawMaximumRestartedLeftCosine = rawRestartedLeftCosines.maxOrNull()
+                        weakestLeftResidualRawPreviousAcceptedLeftCorrectionCosine =
+                            stableDiagnosticCosine(rLRaw, previousAcceptedLeftCorrection)
+                        weakestLeftResidualRawPreviousRawWeakestLeftResidualCosine =
+                            stableDiagnosticCosine(rLRaw, previousRawWeakestLeftResidual)
+                        weakestLeftResidualOrthogonalizedPreviousAcceptedLeftCorrectionOutsideRestartedLeftCosine =
+                            stableDiagnosticCosine(rLPerp, previousLeftCorrectionOutsideRestartedLeft)
+                        weakestLeftResidualOrthogonalizedPreviousRawWeakestLeftResidualOutsideRestartedLeftCosine =
+                            stableDiagnosticCosine(rLPerp, previousRawLeftResidualOutsideRestartedLeft)
+                        weakestCandidateLeftNorm = stableDiagnosticNorm(candidateLeft)
+                        weakestCandidateLeftOrthogonalizedResidualDirectionCosine =
+                            stableDiagnosticCosine(candidateLeft, rLPerp)
+                        weakestCandidateLeftNormalizationScale = 1.0 / nl
                             val forwardDotRaw = dot(previousForwardImage, rLeft)
                             val adjointDotNormalized = dot(previousCorrection, candidateRight)
                             val adjointDotRescaled = adjointDotNormalized * nl
@@ -2053,7 +2227,34 @@ private data class ModularPrimeRank(
                     rightBasisPreOrthogonalityDefectFrobenius =
                         krylovBasisAudit.right.preOrthogonalityDefectFrobenius,
                     rightBasisPostOrthogonalityDefectFrobenius =
-                        krylovBasisAudit.right.postOrthogonalityDefectFrobenius
+                        krylovBasisAudit.right.postOrthogonalityDefectFrobenius,
+                    forwardPreviousCorrectionNorm = weakestForwardPreviousCorrectionNorm,
+                    leftResidualNorm = weakestLeftResidualNorm,
+                    previousRightCorrectionNorm = weakestPreviousRightCorrectionNorm,
+                    adjointImageNorm = weakestAdjointImageNorm,
+                    cosineDenominatorRatioR = weakestCosineDenominatorRatioR,
+                    cosineDenominatorRatioRInvalidReason = weakestCosineDenominatorRatioRInvalidReason,
+                    rawForwardLeftResidualCosine = weakestRawForwardLeftResidualCosine,
+                    rawAdjointImagePreviousCorrectionCosine = weakestRawAdjointImagePreviousCorrectionCosine,
+                    postMgsLeftResidualNorm = weakestPostMgsLeftResidualNorm,
+                    postMgsAdjointImageNorm = weakestPostMgsAdjointImageNorm,
+                    postMgsCosineDenominatorRatioR = weakestPostMgsCosineDenominatorRatioR,
+                    leftResidualRemovedNorm = weakestLeftResidualRemovedNorm,
+                    leftResidualOrthogonalizedNorm = weakestLeftResidualOrthogonalizedNorm,
+                    leftResidualRemovedEnergyFraction = weakestLeftResidualRemovedEnergyFraction,
+                    leftResidualOrthogonalizedEnergyFraction = weakestLeftResidualOrthogonalizedEnergyFraction,
+                    leftResidualDecompositionReconstructionError = weakestLeftResidualDecompositionReconstructionError,
+                    leftResidualRawRestartedLeftProjectionNormFraction = weakestLeftResidualRawRestartedLeftProjectionNormFraction,
+                    leftResidualRawMaximumRestartedLeftCosine = weakestLeftResidualRawMaximumRestartedLeftCosine,
+                    leftResidualRawPreviousAcceptedLeftCorrectionCosine = weakestLeftResidualRawPreviousAcceptedLeftCorrectionCosine,
+                    leftResidualRawPreviousRawWeakestLeftResidualCosine = weakestLeftResidualRawPreviousRawWeakestLeftResidualCosine,
+                    leftResidualOrthogonalizedPreviousAcceptedLeftCorrectionOutsideRestartedLeftCosine =
+                        weakestLeftResidualOrthogonalizedPreviousAcceptedLeftCorrectionOutsideRestartedLeftCosine,
+                    leftResidualOrthogonalizedPreviousRawWeakestLeftResidualOutsideRestartedLeftCosine =
+                        weakestLeftResidualOrthogonalizedPreviousRawWeakestLeftResidualOutsideRestartedLeftCosine,
+                    candidateLeftNorm = weakestCandidateLeftNorm,
+                    candidateLeftOrthogonalizedResidualDirectionCosine = weakestCandidateLeftOrthogonalizedResidualDirectionCosine,
+                    candidateLeftNormalizationScale = weakestCandidateLeftNormalizationScale,
                 )
                 try {
                     writeInterRestartInvariantFailureReport(invariantAudits, failureMessage, failureContext)
