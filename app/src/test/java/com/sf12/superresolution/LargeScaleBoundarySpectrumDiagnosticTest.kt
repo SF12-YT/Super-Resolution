@@ -76,7 +76,7 @@ class LargeScaleBoundarySpectrumDiagnosticTest {
         return VectorPairAudit(dotAudit, ScalarAudit(cosine, true, passed))
     }
     private fun scalarAuditJson(a: ScalarAudit): String =
-        """{\"value\":${a.value?.let { jnum(it) } ?: \"null\"},\"valid\":${a.valid},\"passed\":${a.passed?.toString() ?: \"null\"}}"""
+        """{"value":${a.value?.let { jnum(it) } ?: "null"},"valid":${a.valid},"passed":${a.passed?.toString() ?: "null"}}"""
     private fun axpy(y: DoubleArray, a: Double, x: DoubleArray) {
         for (i in y.indices) y[i] += a * x[i]
     }
@@ -4323,4 +4323,29 @@ private fun jcombined54(d: Combined54Check): String {
         println("SR_ABC_3072_JSON=$json")
         assertTrue("machine-readable report missing",report.isFile&&report.length()>0L)
     }
+    @Test
+    fun interRestartScalarAuditGuardsNonFiniteAndNearZeroInputs() {
+        val unit = doubleArrayOf(1.0, 0.0)
+        val orthogonal = doubleArrayOf(0.0, 1.0)
+        val valid = vectorPairAudit(unit, orthogonal, true)
+        assertTrue(valid.dot.valid)
+        assertTrue(valid.dot.passed == null)
+        assertTrue(valid.cosine.valid)
+        assertTrue(valid.cosine.value == 0.0)
+        assertTrue(valid.cosine.passed == true)
+        val descriptive = vectorPairAudit(unit, orthogonal, false)
+        assertTrue(descriptive.cosine.valid && descriptive.cosine.passed == null)
+        val belowFloor = vectorPairAudit(doubleArrayOf(1e-13, 0.0), unit, true)
+        assertTrue(belowFloor.dot.value == null && !belowFloor.dot.valid && belowFloor.dot.passed == null)
+        assertTrue(belowFloor.cosine.value == null && !belowFloor.cosine.valid && belowFloor.cosine.passed == null)
+        val nonFiniteNorm = vectorPairAudit(doubleArrayOf(Double.NaN, 0.0), unit, true)
+        assertTrue(nonFiniteNorm.dot.value == null && !nonFiniteNorm.dot.valid && nonFiniteNorm.dot.passed == null)
+        assertTrue(nonFiniteNorm.cosine.value == null && !nonFiniteNorm.cosine.valid && nonFiniteNorm.cosine.passed == null)
+        val nonFiniteDot = vectorPairAudit(doubleArrayOf(Double.MAX_VALUE, 0.0), doubleArrayOf(2.0, 0.0), true)
+        assertTrue(nonFiniteDot.dot.value == null && !nonFiniteDot.dot.valid && nonFiniteDot.dot.passed == null)
+        assertTrue(nonFiniteDot.cosine.value == null && !nonFiniteDot.cosine.valid && nonFiniteDot.cosine.passed == null)
+        assertTrue(!scalarAuditJson(nonFiniteDot.dot).contains("NaN"))
+        assertTrue(!scalarAuditJson(nonFiniteDot.dot).contains("Infinity"))
+    }
+
 }
