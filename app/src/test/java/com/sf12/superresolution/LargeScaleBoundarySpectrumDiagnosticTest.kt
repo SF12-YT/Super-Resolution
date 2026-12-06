@@ -1460,10 +1460,12 @@ private data class ModularPrimeRank(
                     nr, rightInnovationFraction, attempts
                 )
             }
-            basisCheckpointAudits += basisCheckpointAudit(
-                "NEXT_RESTART_SUBSPACE_RECONSTRUCTION",
-                restartedLeft, restartedRight, rows.size, columnCount
-            )
+            if (appended > 0) {
+                basisCheckpointAudits += basisCheckpointAudit(
+                    "NEXT_RESTART_SUBSPACE_RECONSTRUCTION",
+                    restartedLeft, restartedRight, rows.size, columnCount
+                )
+            }
             history += ThickRestartIteration(
                 restart, rightBasis.size, weakest, appended, expansionTrace, frozenAudit,
                 basisCheckpointAudits, relativeChange
@@ -3476,13 +3478,15 @@ private fun jcombined54(d: Combined54Check): String {
             doubleArrayOf(1.0, 0.0, 0.0, 0.0),
             doubleArrayOf(0.0, 1e-18, 0.0, 0.0)
         )
-        val audit = auditBasisPair(raw, emptyList(), 4, 2)
+        val cleanedZeroColumns = listOf(DoubleArray(4), DoubleArray(4))
+        val audit = auditBasisPair(raw, cleanedZeroColumns, 4, 2)
         assertEquals(1, audit.preCleaningRank)
         assertEquals(0, audit.postCleaningRank)
         assertEquals(1, audit.rankDropCount)
         assertTrue(audit.rankCollapsedToZero)
         assertTrue(!audit.rankIncreaseAnomaly)
-        assertTrue(audit.postEmptyInputBasis)
+        assertTrue(!audit.postEmptyInputBasis)
+        assertTrue(audit.postNumericalRankZeroFromSpectrum)
     }
 
     @Test
@@ -3665,9 +3669,8 @@ private fun jcombined54(d: Combined54Check): String {
                     "RETAINED_12_SMALLEST_RITZ_PAIRS"
                 )
                 checkpoints.containsAll(required) &&
-                    (if (step.restart < cThickRestartedGolubKahan.requestedRestarts)
-                        "NEXT_RESTART_SUBSPACE_RECONSTRUCTION" in checkpoints
-                    else "NEXT_RESTART_SUBSPACE_RECONSTRUCTION" !in checkpoints) &&
+                    (("NEXT_RESTART_SUBSPACE_RECONSTRUCTION" in checkpoints) ==
+                        (step.appendedCorrectionPairs > 0)) &&
                     step.basisCheckpointAudits.all { checkpoint ->
                         checkpoint.left.originalRowCount == 3300 &&
                             checkpoint.right.originalRowCount == N &&
