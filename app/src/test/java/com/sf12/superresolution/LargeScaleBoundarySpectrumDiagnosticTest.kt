@@ -3288,15 +3288,15 @@ private fun jcombined54(d: Combined54Check): String {
 
     @Test
     fun `joint residual SVD returns null right reference for zero paired image`() {
+        // Match the live diagnostic's ambient dimensions while keeping the
+        // synthetic two-column case small in rank and deterministic.
+        val left0 = DoubleArray(3300).also { it[0] = 1.0 }
+        val left1 = DoubleArray(3300).also { it[1] = 0.5 }
+        val rightZero0 = DoubleArray(3072)
+        val rightZero1 = DoubleArray(3072)
         val audit = jointResidualSvdReference(
-            leftColumns = listOf(
-                doubleArrayOf(1.0, 0.0),
-                doubleArrayOf(0.0, 0.5)
-            ),
-            rightColumns = listOf(
-                doubleArrayOf(0.0, 0.0, 0.0),
-                doubleArrayOf(0.0, 0.0, 0.0)
-            ),
+            leftColumns = listOf(left0, left1),
+            rightColumns = listOf(rightZero0, rightZero1),
             rightSignalNormFloor = 1e-12
         )
 
