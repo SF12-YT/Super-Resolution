@@ -582,6 +582,29 @@ private data class ModularPrimeRank(
         val left: BasisRankAudit,
         val right: BasisRankAudit
     )
+    private data class DiscardedRitzVectors(
+        val left: List<DoubleArray>,
+        val right: List<DoubleArray>
+    )
+    private data class SubspaceOverlapSideAudit(
+        val retainedRank: Int,
+        val discardedRank: Int,
+        val crossGram: Array<DoubleArray>,
+        val alignmentSingularValues: DoubleArray,
+        val etaAlignment: Double,
+        val etaResidual: Double,
+        val principalAnglesRadians: DoubleArray,
+        val referenceNormSquared: Double?,
+        val retainedReferenceEnergy: Double?,
+        val discardedReferenceEnergy: Double?,
+        val retainedReferenceEnergyFraction: Double?,
+        val discardedReferenceEnergyFraction: Double?
+    )
+    private data class RetainedDiscardedOverlapAudit(
+        val left: SubspaceOverlapSideAudit,
+        val right: SubspaceOverlapSideAudit,
+        val energiesAreAdditive: Boolean = false
+    )
     private data class SmallCoreSvd(
         val singularValues: DoubleArray,
         /** Row = right-space coordinate; column = singular vector. */
@@ -810,6 +833,106 @@ private data class ModularPrimeRank(
         )
     }
 
+    private fun liftDiscardedRitzVectors(
+        leftBasis: List<DoubleArray>,
+        rightBasis: List<DoubleArray>,
+        core: Array<DoubleArray>,
+        svd: SmallCoreSvd,
+        firstDiscardedIndex: Int
+    ): DiscardedRitzVectors {
+        val left = mutableListOf<DoubleArray>()
+        val right = mutableListOf<DoubleArray>()
+        for (index in firstDiscardedIndex until svd.singularValues.size) {
+            val sigma = svd.singularValues[index]
+            if (!(sigma > 1e-300 && sigma.isFinite())) continue
+            val rightCoefficients = DoubleArray(rightBasis.size) { svd.rightVectors[it][index] }
+            val leftCoefficients = DoubleArray(leftBasis.size) { row ->
+                var value = 0.0
+                for (column in rightBasis.indices) value += core[row][column] * rightCoefficients[column]
+                value / sigma
+            }
+            val leftVector = DoubleArray(leftBasis.first().size)
+            for (i in leftBasis.indices) axpy(leftVector, leftCoefficients[i], leftBasis[i])
+            val rightVector = DoubleArray(rightBasis.first().size)
+            for (i in rightBasis.indices) axpy(rightVector, rightCoefficients[i], rightBasis[i])
+            if (leftVector.all { it.isFinite() } && rightVector.all { it.isFinite() }) {
+                left += leftVector
+                right += rightVector
+            }
+        }
+        return DiscardedRitzVectors(left, right)
+    }
+
+    private fun subspaceOverlapSideAudit(
+        retainedColumns: List<DoubleArray>,
+        discardedColumns: List<DoubleArray>,
+        reference: DoubleArray?,
+        rowCount: Int
+    ): SubspaceOverlapSideAudit {
+        require(retainedColumns.all { it.size == rowCount })
+        require(discardedColumns.all { it.size == rowCount })
+        if (reference != null) require(reference.size == rowCount)
+        val retained = cleanedBasisByTwoPassMgs(retainedColumns)
+        val discarded = cleanedBasisByTwoPassMgs(discardedColumns)
+        val retainedRank = retained.size
+        val discardedRank = discarded.size
+        val crossGram = Array(retainedRank) { i ->
+            DoubleArray(discardedRank) { j -> dot(retained[i], discarded[j]) }
+        }
+        val alignmentSvd = if (retainedRank > 0 && discardedRank > 0)
+            oneSidedJacobiSvd(crossGram) else null
+        val alignmentValues = alignmentSvd?.singularValues ?: DoubleArray(0)
+        val etaAlignment = alignmentValues.lastOrNull() ?: 0.0
+        val residualColumns = retained.map { retainedVector ->
+            val residual = retainedVector.copyOf()
+            for (discardedVector in discarded) {
+                axpy(residual, -dot(discardedVector, retainedVector), discardedVector)
+            }
+            residual
+        }
+        val residualSvd = if (residualColumns.isNotEmpty() && rowCount > 0)
+            oneSidedJacobiSvd(basisColumnMatrix(residualColumns, rowCount)) else null
+        val etaResidual = residualSvd?.singularValues?.lastOrNull() ?: 0.0
+        val angleCount = retainedRank
+        val finitePrincipalCosines = if (alignmentSvd == null) emptyList() else
+            alignmentValues.takeLast(min(retainedRank, discardedRank)).sortedDescending()
+        val principalAngles = DoubleArray(angleCount) { index ->
+            if (index >= finitePrincipalCosines.size) Math.PI / 2.0
+            else acos(finitePrincipalCosines[index].coerceIn(0.0, 1.0))
+        }
+        val referenceNormSquared = reference?.let { dot(it, it) }
+        val retainedEnergy = reference?.let { vector ->
+            retained.sumOf { q -> val projection = dot(q, vector); projection * projection }
+        }
+        val discardedEnergy = reference?.let { vector ->
+            discarded.sumOf { q -> val projection = dot(q, vector); projection * projection }
+        }
+        return SubspaceOverlapSideAudit(
+            retainedRank, discardedRank, crossGram, alignmentValues,
+            etaAlignment, etaResidual, principalAngles,
+            referenceNormSquared, retainedEnergy, discardedEnergy,
+            if (referenceNormSquared != null && referenceNormSquared > 0.0)
+                retainedEnergy!! / referenceNormSquared else null,
+            if (referenceNormSquared != null && referenceNormSquared > 0.0)
+                discardedEnergy!! / referenceNormSquared else null
+        )
+    }
+
+    private fun retainedDiscardedOverlapAudit(
+        retained: List<LiftedSingularRitz>,
+        discarded: DiscardedRitzVectors,
+        reference: JointResidualSvdReference,
+        leftRowCount: Int,
+        rightRowCount: Int
+    ): RetainedDiscardedOverlapAudit = RetainedDiscardedOverlapAudit(
+        left = subspaceOverlapSideAudit(
+            retained.map { it.leftVector }, discarded.left, reference.leftReference, leftRowCount
+        ),
+        right = subspaceOverlapSideAudit(
+            retained.map { it.rightVector }, discarded.right, reference.pairedRightReference, rightRowCount
+        )
+    )
+
     /**
      * Deterministic fully re-orthogonalized Golub-Kahan bidiagonalization of
      * sparse A_C, followed by direct one-sided Jacobi SVD of its projected core.
@@ -1004,6 +1127,7 @@ private data class ModularPrimeRank(
         val correctionExpansionTrace: List<CorrectionExpansionTrace>,
         val frozenBasisInnovationAudit: FrozenBasisInnovationAudit,
         val basisCheckpointAudits: List<BasisCheckpointAudit>,
+        val retainedDiscardedOverlapAudit: RetainedDiscardedOverlapAudit,
         val maximumRelativeChangeFromPreviousRestart: Double?
     )
     private data class ThickRestartedGolubKahanDiagnostic(
@@ -1370,10 +1494,17 @@ private data class ModularPrimeRank(
             // This audit is frozen before any sequential correction is appended.
             // Every residual is projected against the same immutable 12-vector bases.
             val frozenAudit = frozenBasisInnovationAudit(rows, columnCount, retained)
+            val discardedRitzVectors = liftDiscardedRitzVectors(
+                leftBasis, rightBasis, core, svd, retained.size
+            )
+            val overlapAudit = retainedDiscardedOverlapAudit(
+                retained, discardedRitzVectors, frozenAudit.jointResidualSvdReference,
+                rows.size, columnCount
+            )
             if (restart == restartCount) {
                 history += ThickRestartIteration(
                     restart, rightBasis.size, weakest, 0, emptyList(), frozenAudit,
-                    basisCheckpointAudits, relativeChange
+                    basisCheckpointAudits, overlapAudit, relativeChange
                 )
                 break
             }
@@ -1468,7 +1599,7 @@ private data class ModularPrimeRank(
             }
             history += ThickRestartIteration(
                 restart, rightBasis.size, weakest, appended, expansionTrace, frozenAudit,
-                basisCheckpointAudits, relativeChange
+                basisCheckpointAudits, overlapAudit, relativeChange
             )
             previousSmallest = currentValues
             if (appended == 0) break
@@ -3358,6 +3489,12 @@ private fun jgolubKahan(d: GolubKahanDiagnostic): String {
     private fun jmatrix(matrix: Array<DoubleArray>): String =
         matrix.joinToString(prefix = "[", postfix = "]") { row -> jarr(row.asIterable()) }
 
+    private fun jSubspaceOverlapSide(a: SubspaceOverlapSideAudit): String =
+        """{"retainedRank":${a.retainedRank},"discardedRank":${a.discardedRank},"crossGram":${jmatrix(a.crossGram)},"alignmentSingularValuesRaw":${jarr(a.alignmentSingularValues.asIterable())},"etaAlignmentSpectralNorm":${jnum(a.etaAlignment)},"etaResidualSpectralNorm":${jnum(a.etaResidual)},"principalAnglesRadians":${jarr(a.principalAnglesRadians.asIterable())},"referenceNormSquared":${a.referenceNormSquared?.let { jnum(it) } ?: "null"},"retainedReferenceEnergy":${a.retainedReferenceEnergy?.let { jnum(it) } ?: "null"},"discardedReferenceEnergy":${a.discardedReferenceEnergy?.let { jnum(it) } ?: "null"},"retainedReferenceEnergyFraction":${a.retainedReferenceEnergyFraction?.let { jnum(it) } ?: "null"},"discardedReferenceEnergyFraction":${a.discardedReferenceEnergyFraction?.let { jnum(it) } ?: "null"},"energyInterpretation":"Retained and discarded energies are separate projections and are not an additive partition; overlapping subspaces can count shared reference energy in both."}"""
+
+    private fun jRetainedDiscardedOverlap(a: RetainedDiscardedOverlapAudit): String =
+        """{"leftReference":${jSubspaceOverlapSide(a.left)},"rightReference":${jSubspaceOverlapSide(a.right)},"energiesAreAdditive":${a.energiesAreAdditive}}"""
+
     private fun jBasisRankAudit(a: BasisRankAudit): String =
         """{"originalRowCount":${a.originalRowCount},"originalColumnCount":${a.originalColumnCount},"sigmaMax":${jnum(a.sigmaMax)},"fixedTolerance":${jnum(a.fixedTolerance)},"preSingularValues":${jarr(a.preSingularValues.asIterable())},"postSingularValues":${jarr(a.postSingularValues.asIterable())},"preCleaningRank":${a.preCleaningRank},"postCleaningRank":${a.postCleaningRank},"rankDropCount":${a.rankDropCount},"rankCollapsedToZero":${a.rankCollapsedToZero},"rankIncreaseAnomaly":${a.rankIncreaseAnomaly},"preEmptyInputBasis":${a.preEmptyInputBasis},"postEmptyInputBasis":${a.postEmptyInputBasis},"preNumericalRankZeroFromSpectrum":${a.preNumericalRankZeroFromSpectrum},"postNumericalRankZeroFromSpectrum":${a.postNumericalRankZeroFromSpectrum},"preOrthogonalityDefectFrobenius":${jnum(a.preOrthogonalityDefectFrobenius)},"postOrthogonalityDefectFrobenius":${jnum(a.postOrthogonalityDefectFrobenius)}}"""
 
@@ -3384,7 +3521,7 @@ private fun jgolubKahan(d: GolubKahanDiagnostic): String {
             val joint = frozenAudit.jointResidualSvdReference
             val pairedRight = joint.pairedRightReference?.let { jarr(it.asIterable()) } ?: "null"
             val change = step.maximumRelativeChangeFromPreviousRestart?.let { jnum(it) } ?: "null"
-            """{"restart":${step.restart},"projectedDimension":${step.projectedDimension},"appendedCorrectionPairs":${step.appendedCorrectionPairs},"maximumRelativeChangeFromPreviousRestart":$change,"basisCheckpointAudits":${jBasisCheckpointAudits(step.basisCheckpointAudits)},"frozenBasisInnovation":{"basisDefinition":"each residual independently reorthogonalized against immutable copies of the same retained 12 left/right Ritz vectors; no residual correction is appended during this pass","correlationNormFloor":${jnum(frozenAudit.correlationNormFloor)},"maximumFrozenLeftProjectionLeakage":${jnum(frozenAudit.maximumFrozenLeftProjectionLeakage)},"maximumFrozenRightProjectionLeakage":${jnum(frozenAudit.maximumFrozenRightProjectionLeakage)},"columnAlignmentVerified":${frozenAudit.columnAlignmentVerified},"jointResidualSvdReference":{"svdConverged":${joint.svdConverged},"svdSweeps":${joint.svdSweeps},"leadingSingularValue":${jnum(joint.leadingSingularValue)},"secondSingularValue":${joint.secondSingularValue?.let { jnum(it) } ?: "null"},"leadingSingularValueGap":${joint.leadingSingularValueGap?.let { jnum(it) } ?: "null"},"leadingModeExplainedEnergyShare":${jnum(joint.leadingModeExplainedEnergyShare)},"uniquenessTolerance":${jnum(joint.uniquenessTolerance)},"dominantModeUnique":${joint.dominantModeUnique},"leftReference":${jarr(joint.leftReference.asIterable())},"sharedCoefficients":${jarr(joint.sharedCoefficients.asIterable())},"signLockPivotIndex":${joint.signLockPivotIndex},"signLockApplied":${joint.signLockApplied},"reconstructionResidualFrobenius":${jnum(joint.reconstructionResidualFrobenius)},"pairedRightImageNorm":${jnum(joint.pairedRightImageNorm)},"pairedRightGuardNorm":${jnum(joint.pairedRightGuardNorm)},"rightReferenceAboveSignalFloor":${joint.rightReferenceAboveSignalFloor},"pairedRightPhaseAlignment":${joint.pairedRightPhaseAlignment?.let { jnum(it) } ?: "null"},"pairedRightDimensionVerified":${joint.pairedRightDimensionVerified},"pairedRightDegenerateNorm":${joint.pairedRightDegenerateNorm},"pairedRightReference":$pairedRight},"pairs":$frozenPairs,"leftResidualGramMatrix":${jmatrix(frozenAudit.leftResidualGramMatrix)},"leftResidualNormalizedCorrelationMatrix":${jmatrix(frozenAudit.leftResidualCorrelationMatrix)},"leftMaximumAbsoluteOffDiagonalCorrelation":${jnum(frozenAudit.leftMaximumAbsoluteOffDiagonalCorrelation)},"rightResidualGramMatrix":${jmatrix(frozenAudit.rightResidualGramMatrix)},"rightResidualNormalizedCorrelationMatrix":${jmatrix(frozenAudit.rightResidualCorrelationMatrix)},"rightMaximumAbsoluteOffDiagonalCorrelation":${jnum(frozenAudit.rightMaximumAbsoluteOffDiagonalCorrelation)}},"sequentialCorrectionExpansionTrace":$expansionTrace,"smallestRitzPairs":$pairs}"""
+            """{"restart":${step.restart},"projectedDimension":${step.projectedDimension},"appendedCorrectionPairs":${step.appendedCorrectionPairs},"maximumRelativeChangeFromPreviousRestart":$change,"basisCheckpointAudits":${jBasisCheckpointAudits(step.basisCheckpointAudits)},"retainedDiscardedOverlapAudit":${jRetainedDiscardedOverlap(step.retainedDiscardedOverlapAudit)},"frozenBasisInnovation":{"basisDefinition":"each residual independently reorthogonalized against immutable copies of the same retained 12 left/right Ritz vectors; no residual correction is appended during this pass","correlationNormFloor":${jnum(frozenAudit.correlationNormFloor)},"maximumFrozenLeftProjectionLeakage":${jnum(frozenAudit.maximumFrozenLeftProjectionLeakage)},"maximumFrozenRightProjectionLeakage":${jnum(frozenAudit.maximumFrozenRightProjectionLeakage)},"columnAlignmentVerified":${frozenAudit.columnAlignmentVerified},"jointResidualSvdReference":{"svdConverged":${joint.svdConverged},"svdSweeps":${joint.svdSweeps},"leadingSingularValue":${jnum(joint.leadingSingularValue)},"secondSingularValue":${joint.secondSingularValue?.let { jnum(it) } ?: "null"},"leadingSingularValueGap":${joint.leadingSingularValueGap?.let { jnum(it) } ?: "null"},"leadingModeExplainedEnergyShare":${jnum(joint.leadingModeExplainedEnergyShare)},"uniquenessTolerance":${jnum(joint.uniquenessTolerance)},"dominantModeUnique":${joint.dominantModeUnique},"leftReference":${jarr(joint.leftReference.asIterable())},"sharedCoefficients":${jarr(joint.sharedCoefficients.asIterable())},"signLockPivotIndex":${joint.signLockPivotIndex},"signLockApplied":${joint.signLockApplied},"reconstructionResidualFrobenius":${jnum(joint.reconstructionResidualFrobenius)},"pairedRightImageNorm":${jnum(joint.pairedRightImageNorm)},"pairedRightGuardNorm":${jnum(joint.pairedRightGuardNorm)},"rightReferenceAboveSignalFloor":${joint.rightReferenceAboveSignalFloor},"pairedRightPhaseAlignment":${joint.pairedRightPhaseAlignment?.let { jnum(it) } ?: "null"},"pairedRightDimensionVerified":${joint.pairedRightDimensionVerified},"pairedRightDegenerateNorm":${joint.pairedRightDegenerateNorm},"pairedRightReference":$pairedRight},"pairs":$frozenPairs,"leftResidualGramMatrix":${jmatrix(frozenAudit.leftResidualGramMatrix)},"leftResidualNormalizedCorrelationMatrix":${jmatrix(frozenAudit.leftResidualCorrelationMatrix)},"leftMaximumAbsoluteOffDiagonalCorrelation":${jnum(frozenAudit.leftMaximumAbsoluteOffDiagonalCorrelation)},"rightResidualGramMatrix":${jmatrix(frozenAudit.rightResidualGramMatrix)},"rightResidualNormalizedCorrelationMatrix":${jmatrix(frozenAudit.rightResidualCorrelationMatrix)},"rightMaximumAbsoluteOffDiagonalCorrelation":${jnum(frozenAudit.rightMaximumAbsoluteOffDiagonalCorrelation)}},"sequentialCorrectionExpansionTrace":$expansionTrace,"smallestRitzPairs":$pairs}"""
         }
         return """{"rows":${d.rows},"columns":${d.columns},"startingSeed":${d.startingSeed},"requestedInitialKrylovPairs":${d.requestedInitialKrylovPairs},"actualInitialKrylovPairs":${d.actualInitialKrylovPairs},"requestedRestarts":${d.requestedRestarts},"actualRestarts":${d.actualRestarts},"retainedRitzPairs":${d.retainedRitzPairs},"maximumBasisOrthogonalityLeakage":${jnum(d.maximumBasisOrthogonalityLeakage)},"initialCompatibleLeftVectorNorm":${jnum(d.initialCompatibleLeftVectorNorm)},"rowSpacePreservedByConstruction":${d.rowSpacePreservedByConstruction},"initialization":"u0=normalize(A_C z); v1=normalize(A_C^T u0), u0 in range(A_C)","rightSpaceInvariant":"right vectors are A_C^T images or row-space combinations and A_C^T residuals; no numerical nullspace projector is assembled","method":"THICK_RESTARTED_TWO_SIDED_RESIDUAL_EXPANSION_WITH_FROZEN_BASIS_GRAM_AUDIT","operatorApplication":"direct A_C and A_C^T; no global A_C^T A_C formation","relativeResidualTolerance":${d.relativeResidualTolerance},"relativeStabilityTolerance":${d.relativeStabilityTolerance},"weakestRitzPairsConverged":${d.weakestRitzPairsConverged},"stableAcrossLastRestarts":${d.stableAcrossLastRestarts},"iterations":$history,"interpretation":"Frozen-basis innovation is measured independently for each retained pair against the same immutable retained bases before sequential corrections; Gram and normalized-correlation matrices show dependence among these innovations. Sequential expansion is reported separately. Correlations for innovations below correlationNormFloor are null. Existing two-sided residual and cross-restart stability gates are unchanged; no smallest-nonzero singular value is inferred unless both gates pass."}"""
     }
@@ -3691,6 +3828,22 @@ private fun jcombined54(d: Combined54Check): String {
                             checkpoint.left.rankIncreaseAnomaly == (checkpoint.left.rankDropCount < 0) &&
                             checkpoint.right.rankIncreaseAnomaly == (checkpoint.right.rankDropCount < 0)
                     }
+            })
+        assertTrue("C retained/discarded overlap metrics must be finite and dimensionally consistent",
+            cThickRestartedGolubKahan.iterations.all { step ->
+                val overlap = step.retainedDiscardedOverlapAudit
+                listOf(overlap.left, overlap.right).all { side ->
+                    side.retainedRank == 12 && side.discardedRank >= 0 &&
+                        side.crossGram.size == side.retainedRank &&
+                        side.crossGram.all { it.size == side.discardedRank } &&
+                        side.alignmentSingularValues.all { it.isFinite() && it >= 0.0 } &&
+                        side.etaAlignment.isFinite() && side.etaResidual.isFinite() &&
+                        side.principalAnglesRadians.size == side.retainedRank &&
+                        side.principalAnglesRadians.all { it.isFinite() && it in 0.0..(Math.PI / 2.0 + 1e-12) } &&
+                        (side.referenceNormSquared == null || side.referenceNormSquared.isFinite()) &&
+                        (side.retainedReferenceEnergy == null || side.retainedReferenceEnergy.isFinite()) &&
+                        (side.discardedReferenceEnergy == null || side.discardedReferenceEnergy.isFinite())
+                } && !overlap.energiesAreAdditive
             })
         assertTrue("C frozen-basis audit must independently trace all 12 retained pairs",
             cThickRestartedGolubKahan.iterations.all {
