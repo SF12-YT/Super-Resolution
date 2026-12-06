@@ -561,12 +561,17 @@ private data class ModularPrimeRank(
     private data class BasisRankAudit(
         val originalRowCount: Int,
         val originalColumnCount: Int,
+        val postCleaningColumnCount: Int,
         val sigmaMax: Double,
         val fixedTolerance: Double,
-        val preSingularValues: DoubleArray,
+        val preSingularValues: Double,
         val postSingularValues: DoubleArray,
         val preCleaningRank: Int,
         val postCleaningRank: Int,
+        val preSmallestKeptSingularValue: Double?,
+        val preLargestDroppedSingularValue: Double?,
+        val postSmallestKeptSingularValue: Double?,
+        val postLargestDroppedSingularValue: Double?,
         val rankDropCount: Int,
         val rankCollapsedToZero: Boolean,
         val rankIncreaseAnomaly: Boolean,
@@ -575,7 +580,9 @@ private data class ModularPrimeRank(
         val preNumericalRankZeroFromSpectrum: Boolean,
         val postNumericalRankZeroFromSpectrum: Boolean,
         val preOrthogonalityDefectFrobenius: Double,
-        val postOrthogonalityDefectFrobenius: Double
+        val postOrthogonalityDefectFrobenius: Double,
+        val toleranceFormula: String = "epsilon_machine * max(original_m, original_n) * raw_sigma_max",
+        val rankBoundarySemantics: String = "kept iff singular_value > fixed_tau; dropped iff singular_value <= fixed_tau"
     )
     private data class BasisCheckpointAudit(
         val checkpoint: String,
@@ -778,15 +785,22 @@ private data class ModularPrimeRank(
         val preNumericalZero = !preEmpty && preValues.none { it > fixedTolerance }
         val postNumericalZero = !postEmpty && postValues.none { it > fixedTolerance }
         val rankDrop = preRank - postRank
+        fun smallestKept(values: DoubleArray): Double? = values.filter { it > fixedTolerance }.minOrNull()
+        fun largestDropped(values: DoubleArray): Double? = values.filter { it <= fixedTolerance }.maxOrNull()
         return BasisRankAudit(
             originalRowCount = originalRowCount,
             originalColumnCount = originalColumnCount,
+            postCleaningColumnCount = cleanedColumns.size,
             sigmaMax = sigmaMax,
             fixedTolerance = fixedTolerance,
             preSingularValues = preValues,
             postSingularValues = postValues,
             preCleaningRank = preRank,
             postCleaningRank = postRank,
+            preSmallestKeptSingularValue = smallestKept(preValues),
+            preLargestDroppedSingularValue = largestDropped(preValues),
+            postSmallestKeptSingularValue = smallestKept(postValues),
+            postLargestDroppedSingularValue = largestDropped(postValues),
             rankDropCount = rankDrop,
             rankCollapsedToZero = preRank > 0 && postRank == 0,
             rankIncreaseAnomaly = rankDrop < 0,
@@ -3496,7 +3510,7 @@ private fun jgolubKahan(d: GolubKahanDiagnostic): String {
         """{"leftReference":${jSubspaceOverlapSide(a.left)},"rightReference":${jSubspaceOverlapSide(a.right)},"energiesAreAdditive":${a.energiesAreAdditive}}"""
 
     private fun jBasisRankAudit(a: BasisRankAudit): String =
-        """{"originalRowCount":${a.originalRowCount},"originalColumnCount":${a.originalColumnCount},"sigmaMax":${jnum(a.sigmaMax)},"fixedTolerance":${jnum(a.fixedTolerance)},"preSingularValues":${jarr(a.preSingularValues.asIterable())},"postSingularValues":${jarr(a.postSingularValues.asIterable())},"preCleaningRank":${a.preCleaningRank},"postCleaningRank":${a.postCleaningRank},"rankDropCount":${a.rankDropCount},"rankCollapsedToZero":${a.rankCollapsedToZero},"rankIncreaseAnomaly":${a.rankIncreaseAnomaly},"preEmptyInputBasis":${a.preEmptyInputBasis},"postEmptyInputBasis":${a.postEmptyInputBasis},"preNumericalRankZeroFromSpectrum":${a.preNumericalRankZeroFromSpectrum},"postNumericalRankZeroFromSpectrum":${a.postNumericalRankZeroFromSpectrum},"preOrthogonalityDefectFrobenius":${jnum(a.preOrthogonalityDefectFrobenius)},"postOrthogonalityDefectFrobenius":${jnum(a.postOrthogonalityDefectFrobenius)}}"""
+        """{"originalRowCount":${a.originalRowCount},"originalColumnCount":${a.originalColumnCount},"postCleaningColumnCount":${a.postCleaningColumnCount},"sigmaMax":${jnum(a.sigmaMax)},"fixedTolerance":${jnum(a.fixedTolerance)},"preSingularValues":${jarr(a.preSingularValues.asIterable())},"postSingularValues":${jarr(a.postSingularValues.asIterable())},"preCleaningRank":${a.preCleaningRank},"postCleaningRank":${a.postCleaningRank},"preSmallestKeptSingularValue":${a.preSmallestKeptSingularValue?.let { jnum(it) } ?: "null"},"preLargestDroppedSingularValue":${a.preLargestDroppedSingularValue?.let { jnum(it) } ?: "null"},"postSmallestKeptSingularValue":${a.postSmallestKeptSingularValue?.let { jnum(it) } ?: "null"},"postLargestDroppedSingularValue":${a.postLargestDroppedSingularValue?.let { jnum(it) } ?: "null"},"rankDropCount":${a.rankDropCount},"rankCollapsedToZero":${a.rankCollapsedToZero},"rankIncreaseAnomaly":${a.rankIncreaseAnomaly},"preEmptyInputBasis":${a.preEmptyInputBasis},"postEmptyInputBasis":${a.postEmptyInputBasis},"preNumericalRankZeroFromSpectrum":${a.preNumericalRankZeroFromSpectrum},"postNumericalRankZeroFromSpectrum":${a.postNumericalRankZeroFromSpectrum},"preOrthogonalityDefectFrobenius":${jnum(a.preOrthogonalityDefectFrobenius)},"postOrthogonalityDefectFrobenius":${jnum(a.postOrthogonalityDefectFrobenius)},"toleranceFormula":${jstr(a.toleranceFormula)},"rankBoundarySemantics":${jstr(a.rankBoundarySemantics)}}"""
 
     private fun jBasisCheckpointAudits(audits: List<BasisCheckpointAudit>): String =
         audits.joinToString(prefix = "[", postfix = "]") { audit ->
