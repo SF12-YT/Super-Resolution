@@ -3638,6 +3638,8 @@ private fun jcombined54(d: Combined54Check): String {
         assertTrue(!audit.rankIncreaseAnomaly)
         assertTrue(!audit.postEmptyInputBasis)
         assertTrue(audit.postNumericalRankZeroFromSpectrum)
+        assertEquals(0.0, audit.postLargestDroppedSingularValue!!, 0.0)
+        assertTrue(audit.postSmallestKeptSingularValue == null)
     }
 
     @Test
@@ -3659,6 +3661,10 @@ private fun jcombined54(d: Combined54Check): String {
         assertTrue(audit.rankIncreaseAnomaly)
         assertTrue(!audit.rankCollapsedToZero)
         assertEquals(Math.ulp(1.0) * 4.0 * 1.0, audit.fixedTolerance, 0.0)
+        assertEquals(1.0, audit.preSmallestKeptSingularValue!!, 0.0)
+        assertEquals(1e-18, audit.preLargestDroppedSingularValue!!, 1e-30)
+        assertEquals(1e-14, audit.postSmallestKeptSingularValue!!, 1e-28)
+        assertTrue(audit.postLargestDroppedSingularValue == null)
     }
 
     @Test
@@ -3672,6 +3678,7 @@ private fun jcombined54(d: Combined54Check): String {
         val audit = auditBasisPair(raw, cleaned, 4, 3)
         assertEquals(4, audit.originalRowCount)
         assertEquals(3, audit.originalColumnCount)
+        assertEquals(1, audit.postCleaningColumnCount)
         assertEquals(Math.ulp(1.0) * 4.0, audit.fixedTolerance, 0.0)
         assertEquals(1, audit.preCleaningRank)
         assertEquals(1, audit.postCleaningRank)
