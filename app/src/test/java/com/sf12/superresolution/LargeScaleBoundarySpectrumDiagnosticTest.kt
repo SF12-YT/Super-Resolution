@@ -3667,6 +3667,51 @@ private fun jcombined54(d: Combined54Check): String {
     }
 
     @Test
+    fun `retained discarded overlap distinguishes alignment residual and excess principal angles`() {
+        val e1 = doubleArrayOf(1.0, 0.0, 0.0, 0.0)
+        val e2 = doubleArrayOf(0.0, 1.0, 0.0, 0.0)
+        val audit = subspaceOverlapSideAudit(
+            retainedColumns = listOf(e1, e2),
+            discardedColumns = listOf(e1.copyOf()),
+            reference = e1.copyOf(),
+            rowCount = 4
+        )
+        assertEquals(1, audit.retainedRank)
+        assertEquals(1.0, audit.etaAlignment, 1e-12)
+        assertEquals(1.0, audit.etaResidual, 1e-12)
+        assertEquals(2, audit.principalAnglesRadians.size)
+        assertEquals(0.0, audit.principalAnglesRadians[0], 1e-12)
+        assertEquals(Math.PI / 2.0, audit.principalAnglesRadians[1], 1e-12)
+        assertEquals(1.0, audit.retainedReferenceEnergy!!, 1e-12)
+        assertEquals(1.0, audit.discardedReferenceEnergy!!, 1e-12)
+    }
+
+    @Test
+    fun `retained discarded overlap handles empty subspaces without projector construction`() {
+        val e1 = doubleArrayOf(1.0, 0.0, 0.0)
+        val e2 = doubleArrayOf(0.0, 1.0, 0.0)
+        val noDiscarded = subspaceOverlapSideAudit(
+            retainedColumns = listOf(e1, e2), discardedColumns = emptyList(),
+            reference = null, rowCount = 3
+        )
+        assertEquals(0, noDiscarded.discardedRank)
+        assertEquals(0.0, noDiscarded.etaAlignment, 0.0)
+        assertEquals(1.0, noDiscarded.etaResidual, 1e-12)
+        assertEquals(2, noDiscarded.principalAnglesRadians.size)
+        assertTrue(noDiscarded.principalAnglesRadians.all { abs(it - Math.PI / 2.0) < 1e-12 })
+        assertTrue(noDiscarded.referenceNormSquared == null)
+
+        val noRetained = subspaceOverlapSideAudit(
+            retainedColumns = emptyList(), discardedColumns = listOf(e1),
+            reference = null, rowCount = 3
+        )
+        assertEquals(0, noRetained.retainedRank)
+        assertEquals(0.0, noRetained.etaAlignment, 0.0)
+        assertEquals(0.0, noRetained.etaResidual, 0.0)
+        assertEquals(0, noRetained.principalAnglesRadians.size)
+    }
+
+    @Test
     fun `joint residual SVD returns null right reference for zero paired image`() {
         // Match the live diagnostic's ambient dimensions while keeping the
         // synthetic two-column case small in rank and deterministic.
