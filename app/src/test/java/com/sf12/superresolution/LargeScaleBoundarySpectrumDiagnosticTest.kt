@@ -64,6 +64,23 @@ class LargeScaleBoundarySpectrumDiagnosticTest {
         val successiveRightCorrectionCosine: ScalarAudit, val rawRightResidualNorm: Double?,
         val rightResidualInnovationNorm: Double?, val appendedRightCorrectionNorm: Double?, val rightCorrectionSourceSide: String?
     )
+    private data class InterRestartFailureContext(
+        val restart: Int,
+        val previousRightCorrectionSourceSide: String?,
+        val currentRightCorrectionSourceSide: String?,
+        val previousRawRightResidualNorm: Double?,
+        val currentRawRightResidualNorm: Double?,
+        val previousRightResidualInnovationNorm: Double?,
+        val currentRightResidualInnovationNorm: Double?,
+        val previousAppendedRightCorrectionNorm: Double?,
+        val currentAppendedRightCorrectionNorm: Double?,
+        val previousCorrectionActiveBasisProjectionFraction: Double?,
+        val previousCorrectionRetainedSubspaceProjectionFraction: Double?,
+        val currentRawRightResidualPreviousCorrectionCosine: Double?,
+        val currentRightInnovationPreviousCorrectionCosine: Double?,
+        val rightBasisPreOrthogonalityDefectFrobenius: Double?,
+        val rightBasisPostOrthogonalityDefectFrobenius: Double?
+    )
     private fun invalidScalarAudit(normA: Double? = null, normB: Double? = null) =
         ScalarAudit(null, false, null, normA, normB)
     private fun vectorPairAudit(a: DoubleArray?, b: DoubleArray?, checkTolerance: Boolean): VectorPairAudit {
@@ -878,6 +895,25 @@ private data class ModularPrimeRank(
         return cleaned
     }
 
+    /** Fraction of a vector's norm captured by the span of the supplied columns. */
+    private fun subspaceProjectionFraction(
+        vector: DoubleArray?,
+        columns: List<DoubleArray>
+    ): Double? {
+        if (vector == null || columns.any { it.size != vector.size }) return null
+        val vectorNorm = norm(vector)
+        if (!vectorNorm.isFinite() || vectorNorm <= INTER_RESTART_VECTOR_NORM_FLOOR) return null
+        val orthonormalBasis = cleanedBasisByTwoPassMgs(columns)
+        var projectedNormSquared = 0.0
+        for (basisVector in orthonormalBasis) {
+            val coefficient = dot(basisVector, vector)
+            if (!coefficient.isFinite()) return null
+            projectedNormSquared += coefficient * coefficient
+        }
+        if (!projectedNormSquared.isFinite()) return null
+        return (sqrt(projectedNormSquared) / vectorNorm).takeIf { it.isFinite() }
+    }
+
     private fun basisCheckpointAudit(
         checkpoint: String,
         leftColumns: List<DoubleArray>,
@@ -1482,17 +1518,77 @@ private data class ModularPrimeRank(
         if (it.isFinite()) java.lang.Double.toString(it) else jsonDiagnosticString(it.toString())
     } ?: "null"
 
+    private fun jsonFiniteDouble(value: Double?): String =
+        value?.takeIf { it.isFinite() }?.let { java.lang.Double.toString(it) } ?: "null"
+
+    private fun jsonNonFiniteRaw(value: Double?): String =
+        value?.takeIf { !it.isFinite() }?.let { jsonDiagnosticString(it.toString()) } ?: "null"
+
+    private fun jsonDiagnosticNumberFields(name: String, value: Double?): String =
+        "\"" + name + "\":" + jsonFiniteDouble(value) +
+            ",\"" + name + "Raw\":" + jsonNonFiniteRaw(value)
+
     private fun writeInterRestartInvariantFailureReport(
-        audits: List<Pair<String, ScalarAudit>>, failureMessage: String
+        audits: List<Pair<String, ScalarAudit>>,
+        failureMessage: String,
+        context: InterRestartFailureContext
     ) {
         val invariants = audits.joinToString(prefix = "[", postfix = "]") { (name, audit) ->
             val normA = audit.normA
             val normB = audit.normB
-            """{"name":${jsonDiagnosticString(name)},"value":${jsonDiagnosticDouble(audit.value)},"valid":${audit.valid},"passed":${audit.passed?.toString() ?: "null"},"normA":${jsonDiagnosticDouble(normA)},"normAFinite":${normA?.isFinite()?.toString() ?: "null"},"normABelowFloor":${normA?.let { it.isFinite() && it <= INTER_RESTART_VECTOR_NORM_FLOOR }?.toString() ?: "null"},"normB":${jsonDiagnosticDouble(normB)},"normBFinite":${normB?.isFinite()?.toString() ?: "null"},"normBBelowFloor":${normB?.let { it.isFinite() && it <= INTER_RESTART_VECTOR_NORM_FLOOR }?.toString() ?: "null"}}"""
+            """{"name":${jsonDiagnosticString(name)},${jsonDiagnosticNumberFields("value", audit.value)},"valid":${audit.valid},"passed":${audit.passed?.toString() ?: "null"},${jsonDiagnosticNumberFields("normA", normA)},"normAFinite":${normA?.isFinite()?.toString() ?: "null"},"normABelowFloor":${normA?.let { it.isFinite() && it <= INTER_RESTART_VECTOR_NORM_FLOOR }?.toString() ?: "null"},${jsonDiagnosticNumberFields("normB", normB)},"normBFinite":${normB?.isFinite()?.toString() ?: "null"},"normBBelowFloor":${normB?.let { it.isFinite() && it <= INTER_RESTART_VECTOR_NORM_FLOOR }?.toString() ?: "null"}}"""
         }
+        val contextFields = listOf(
+            "\"restart\":" + context.restart,
+            "\"previousRightCorrectionSourceSide\":" +
+                (context.previousRightCorrectionSourceSide?.let { jsonDiagnosticString(it) } ?: "null"),
+            "\"currentRightCorrectionSourceSide\":" +
+                (context.currentRightCorrectionSourceSide?.let { jsonDiagnosticString(it) } ?: "null"),
+            jsonDiagnosticNumberFields("previousRawRightResidualNorm", context.previousRawRightResidualNorm),
+            jsonDiagnosticNumberFields("currentRawRightResidualNorm", context.currentRawRightResidualNorm),
+            jsonDiagnosticNumberFields(
+                "previousRightResidualInnovationNorm", context.previousRightResidualInnovationNorm
+            ),
+            jsonDiagnosticNumberFields(
+                "currentRightResidualInnovationNorm", context.currentRightResidualInnovationNorm
+            ),
+            jsonDiagnosticNumberFields(
+                "previousAppendedRightCorrectionNorm", context.previousAppendedRightCorrectionNorm
+            ),
+            jsonDiagnosticNumberFields(
+                "currentAppendedRightCorrectionNorm", context.currentAppendedRightCorrectionNorm
+            ),
+            jsonDiagnosticNumberFields(
+                "previousCorrectionActiveBasisProjectionFraction",
+                context.previousCorrectionActiveBasisProjectionFraction
+            ),
+            jsonDiagnosticNumberFields(
+                "previousCorrectionRetainedSubspaceProjectionFraction",
+                context.previousCorrectionRetainedSubspaceProjectionFraction
+            ),
+            jsonDiagnosticNumberFields(
+                "currentRawRightResidualPreviousCorrectionCosine",
+                context.currentRawRightResidualPreviousCorrectionCosine
+            ),
+            jsonDiagnosticNumberFields(
+                "currentRightInnovationPreviousCorrectionCosine",
+                context.currentRightInnovationPreviousCorrectionCosine
+            ),
+            jsonDiagnosticNumberFields(
+                "rightBasisPreOrthogonalityDefectFrobenius",
+                context.rightBasisPreOrthogonalityDefectFrobenius
+            ),
+            jsonDiagnosticNumberFields(
+                "rightBasisPostOrthogonalityDefectFrobenius",
+                context.rightBasisPostOrthogonalityDefectFrobenius
+            )
+        ).joinToString(",")
         val report = diagnosticReportFile()
         report.parentFile?.mkdirs()
-        val json = """{"schema":"sr-abc-3072-inter-restart-failure-v1","status":"FAILED","stage":"inter_restart_orthogonality_invariant","failureMessage":${jsonDiagnosticString(failureMessage)},"invariants":$invariants}"""
+        val json = "{\"schema\":\"sr-abc-3072-inter-restart-failure-v1\"," +
+            "\"status\":\"FAILED\",\"stage\":\"inter_restart_orthogonality_invariant\"," +
+            "\"failureMessage\":" + jsonDiagnosticString(failureMessage) +
+            ",\"failureContext\":{" + contextFields + "},\"invariants\":" + invariants + "}"
         report.writeText(json, Charsets.UTF_8)
         println("SR_ABC_3072_FAILURE_REPORT_PATH=${report.absolutePath}")
     }
@@ -1613,6 +1709,8 @@ private data class ModularPrimeRank(
             var weakestLeftCorrection: DoubleArray? = null
             var weakestRightCorrection: DoubleArray? = null
             var weakestRightCorrectionSourceSide: String? = null
+            var weakestRawRightResidualPreviousCorrectionCosine: Double? = null
+            var weakestInnovationRightResidualPreviousCorrectionCosine: Double? = null
             for ((retainedIndex, pair) in retained.withIndex()) {
                 val sigma = pair.check.singularValueRitz
                 val rLeft = sparseMeasurementApply(rows, pair.rightVector)
@@ -1624,8 +1722,16 @@ private data class ModularPrimeRank(
                 // corrections in this restart; frozen values remain separate.
                 val rawLeftResidualNorm = norm(rLeft)
                 val rawRightResidualNorm = norm(rRight)
+                if (retainedIndex == 0) {
+                    weakestRawRightResidualPreviousCorrectionCosine =
+                        vectorPairAudit(previousAcceptedRightCorrection, rRight, false).cosine.value
+                }
                 maximumLeakage = max(maximumLeakage, reorthogonalize(rLeft, restartedLeft))
                 maximumLeakage = max(maximumLeakage, reorthogonalize(rRight, restartedRight))
+                if (retainedIndex == 0) {
+                    weakestInnovationRightResidualPreviousCorrectionCosine =
+                        vectorPairAudit(previousAcceptedRightCorrection, rRight, false).cosine.value
+                }
                 val nl = norm(rLeft)
                 val nr = norm(rRight)
                 if (retainedIndex == 0) weakestRightResidualInnovationNorm = nr.takeIf { it.isFinite() }
@@ -1717,8 +1823,34 @@ private data class ModularPrimeRank(
                     invariantAudits.joinToString("; ") { (name, audit) ->
                         scalarAuditDiagnostic(name, audit)
                     }
+                val previousRightTracking = history.lastOrNull()?.interRestartTracking
+                val failureContext = InterRestartFailureContext(
+                    restart = restart,
+                    previousRightCorrectionSourceSide = previousRightTracking?.rightCorrectionSourceSide,
+                    currentRightCorrectionSourceSide = weakestRightCorrectionSourceSide,
+                    previousRawRightResidualNorm = previousRightTracking?.rawRightResidualNorm,
+                    currentRawRightResidualNorm = norm(currentRawWeakestRightResidual),
+                    previousRightResidualInnovationNorm = previousRightTracking?.rightResidualInnovationNorm,
+                    currentRightResidualInnovationNorm = weakestRightResidualInnovationNorm,
+                    previousAppendedRightCorrectionNorm = previousRightTracking?.appendedRightCorrectionNorm,
+                    currentAppendedRightCorrectionNorm = weakestRightCorrection?.let { norm(it) },
+                    previousCorrectionActiveBasisProjectionFraction =
+                        subspaceProjectionFraction(previousAcceptedRightCorrection, rightBasis),
+                    previousCorrectionRetainedSubspaceProjectionFraction =
+                        subspaceProjectionFraction(
+                            previousAcceptedRightCorrection, retained.map { it.rightVector }
+                        ),
+                    currentRawRightResidualPreviousCorrectionCosine =
+                        weakestRawRightResidualPreviousCorrectionCosine,
+                    currentRightInnovationPreviousCorrectionCosine =
+                        weakestInnovationRightResidualPreviousCorrectionCosine,
+                    rightBasisPreOrthogonalityDefectFrobenius =
+                        krylovBasisAudit.right.preOrthogonalityDefectFrobenius,
+                    rightBasisPostOrthogonalityDefectFrobenius =
+                        krylovBasisAudit.right.postOrthogonalityDefectFrobenius
+                )
                 try {
-                    writeInterRestartInvariantFailureReport(invariantAudits, failureMessage)
+                    writeInterRestartInvariantFailureReport(invariantAudits, failureMessage, failureContext)
                 } catch (reportFailure: Exception) {
                     System.err.println(
                         "Failed to persist inter-restart failure diagnostics: " +
