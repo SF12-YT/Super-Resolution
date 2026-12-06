@@ -577,6 +577,11 @@ private data class ModularPrimeRank(
         val preOrthogonalityDefectFrobenius: Double,
         val postOrthogonalityDefectFrobenius: Double
     )
+    private data class BasisCheckpointAudit(
+        val checkpoint: String,
+        val left: BasisRankAudit,
+        val right: BasisRankAudit
+    )
     private data class SmallCoreSvd(
         val singularValues: DoubleArray,
         /** Row = right-space coordinate; column = singular vector. */
@@ -789,6 +794,22 @@ private data class ModularPrimeRank(
         return cleaned
     }
 
+    private fun basisCheckpointAudit(
+        checkpoint: String,
+        leftColumns: List<DoubleArray>,
+        rightColumns: List<DoubleArray>,
+        leftRowCount: Int,
+        rightRowCount: Int
+    ): BasisCheckpointAudit {
+        val leftCleaned = cleanedBasisByTwoPassMgs(leftColumns)
+        val rightCleaned = cleanedBasisByTwoPassMgs(rightColumns)
+        return BasisCheckpointAudit(
+            checkpoint = checkpoint,
+            left = auditBasisPair(leftColumns, leftCleaned, leftRowCount, leftColumns.size),
+            right = auditBasisPair(rightColumns, rightCleaned, rightRowCount, rightColumns.size)
+        )
+    }
+
     /**
      * Deterministic fully re-orthogonalized Golub-Kahan bidiagonalization of
      * sparse A_C, followed by direct one-sided Jacobi SVD of its projected core.
@@ -982,6 +1003,7 @@ private data class ModularPrimeRank(
         val smallestRitzPairs: List<SingularRitzCheck>, val appendedCorrectionPairs: Int,
         val correctionExpansionTrace: List<CorrectionExpansionTrace>,
         val frozenBasisInnovationAudit: FrozenBasisInnovationAudit,
+        val basisCheckpointAudits: List<BasisCheckpointAudit>,
         val maximumRelativeChangeFromPreviousRestart: Double?
     )
     private data class ThickRestartedGolubKahanDiagnostic(
@@ -1305,8 +1327,18 @@ private data class ModularPrimeRank(
         var previousSmallest: List<Double>? = null
         var actualRestarts = 0
         for (restart in 0..restartCount) {
+            val basisCheckpointAudits = mutableListOf<BasisCheckpointAudit>()
+            val krylovBasisAudit = basisCheckpointAudit(
+                "KRYLOV_BASIS_AUGMENTATION", leftBasis, rightBasis, rows.size, columnCount
+            )
+            basisCheckpointAudits += krylovBasisAudit
             val core = projectedMeasurementCore(rows, leftBasis, rightBasis)
             val svd = oneSidedJacobiSvd(core)
+            // Projected bidiagonalisation/SVD consumes the same unmodified Krylov
+            // bases, so preserve the exact measured snapshot under this checkpoint.
+            basisCheckpointAudits += krylovBasisAudit.copy(
+                checkpoint = "PROJECTED_BIDIAGONALIZATION_AND_SVD"
+            )
             check(svd.converged) { "Thick-restarted projected-core Jacobi SVD did not converge" }
             val lifted = liftSingularRitzPairs(
                 rows, columnCount, leftBasis, rightBasis, core, svd, retainedPairs
@@ -1324,13 +1356,24 @@ private data class ModularPrimeRank(
                 }
                 largest
             }
+            val selectionAudit = basisCheckpointAudit(
+                "RITZ_VECTOR_SELECTION_AND_ORDERING",
+                lifted.map { it.leftVector }, lifted.map { it.rightVector }, rows.size, columnCount
+            )
+            basisCheckpointAudits += selectionAudit
             val retained = lifted.take(retainedPairs)
+            // Retention is a distinct checkpoint even when the current projected
+            // solve yields exactly the requested number of Ritz pairs.
+            basisCheckpointAudits += selectionAudit.copy(
+                checkpoint = "RETAINED_12_SMALLEST_RITZ_PAIRS"
+            )
             // This audit is frozen before any sequential correction is appended.
             // Every residual is projected against the same immutable 12-vector bases.
             val frozenAudit = frozenBasisInnovationAudit(rows, columnCount, retained)
             if (restart == restartCount) {
                 history += ThickRestartIteration(
-                    restart, rightBasis.size, weakest, 0, emptyList(), frozenAudit, relativeChange
+                    restart, rightBasis.size, weakest, 0, emptyList(), frozenAudit,
+                    basisCheckpointAudits, relativeChange
                 )
                 break
             }
@@ -1417,8 +1460,13 @@ private data class ModularPrimeRank(
                     nr, rightInnovationFraction, attempts
                 )
             }
+            basisCheckpointAudits += basisCheckpointAudit(
+                "NEXT_RESTART_SUBSPACE_RECONSTRUCTION",
+                restartedLeft, restartedRight, rows.size, columnCount
+            )
             history += ThickRestartIteration(
-                restart, rightBasis.size, weakest, appended, expansionTrace, frozenAudit, relativeChange
+                restart, rightBasis.size, weakest, appended, expansionTrace, frozenAudit,
+                basisCheckpointAudits, relativeChange
             )
             previousSmallest = currentValues
             if (appended == 0) break
@@ -3308,6 +3356,14 @@ private fun jgolubKahan(d: GolubKahanDiagnostic): String {
     private fun jmatrix(matrix: Array<DoubleArray>): String =
         matrix.joinToString(prefix = "[", postfix = "]") { row -> jarr(row.asIterable()) }
 
+    private fun jBasisRankAudit(a: BasisRankAudit): String =
+        """{"originalRowCount":${a.originalRowCount},"originalColumnCount":${a.originalColumnCount},"sigmaMax":${jnum(a.sigmaMax)},"fixedTolerance":${jnum(a.fixedTolerance)},"preSingularValues":${jarr(a.preSingularValues.asIterable())},"postSingularValues":${jarr(a.postSingularValues.asIterable())},"preCleaningRank":${a.preCleaningRank},"postCleaningRank":${a.postCleaningRank},"rankDropCount":${a.rankDropCount},"rankCollapsedToZero":${a.rankCollapsedToZero},"rankIncreaseAnomaly":${a.rankIncreaseAnomaly},"preEmptyInputBasis":${a.preEmptyInputBasis},"postEmptyInputBasis":${a.postEmptyInputBasis},"preNumericalRankZeroFromSpectrum":${a.preNumericalRankZeroFromSpectrum},"postNumericalRankZeroFromSpectrum":${a.postNumericalRankZeroFromSpectrum},"preOrthogonalityDefectFrobenius":${jnum(a.preOrthogonalityDefectFrobenius)},"postOrthogonalityDefectFrobenius":${jnum(a.postOrthogonalityDefectFrobenius)}}"""
+
+    private fun jBasisCheckpointAudits(audits: List<BasisCheckpointAudit>): String =
+        audits.joinToString(prefix = "[", postfix = "]") { audit ->
+            """{"checkpoint":${jstr(audit.checkpoint)},"left":${jBasisRankAudit(audit.left)},"right":${jBasisRankAudit(audit.right)}}"""
+        }
+
     private fun jthickRestartedGolubKahan(d: ThickRestartedGolubKahanDiagnostic): String {
         val history = d.iterations.joinToString(prefix = "[", postfix = "]") { step ->
             val pairs = step.smallestRitzPairs.joinToString(prefix = "[", postfix = "]") { p ->
@@ -3326,7 +3382,7 @@ private fun jgolubKahan(d: GolubKahanDiagnostic): String {
             val joint = frozenAudit.jointResidualSvdReference
             val pairedRight = joint.pairedRightReference?.let { jarr(it.asIterable()) } ?: "null"
             val change = step.maximumRelativeChangeFromPreviousRestart?.let { jnum(it) } ?: "null"
-            """{"restart":${step.restart},"projectedDimension":${step.projectedDimension},"appendedCorrectionPairs":${step.appendedCorrectionPairs},"maximumRelativeChangeFromPreviousRestart":$change,"frozenBasisInnovation":{"basisDefinition":"each residual independently reorthogonalized against immutable copies of the same retained 12 left/right Ritz vectors; no residual correction is appended during this pass","correlationNormFloor":${jnum(frozenAudit.correlationNormFloor)},"maximumFrozenLeftProjectionLeakage":${jnum(frozenAudit.maximumFrozenLeftProjectionLeakage)},"maximumFrozenRightProjectionLeakage":${jnum(frozenAudit.maximumFrozenRightProjectionLeakage)},"columnAlignmentVerified":${frozenAudit.columnAlignmentVerified},"jointResidualSvdReference":{"svdConverged":${joint.svdConverged},"svdSweeps":${joint.svdSweeps},"leadingSingularValue":${jnum(joint.leadingSingularValue)},"secondSingularValue":${joint.secondSingularValue?.let { jnum(it) } ?: "null"},"leadingSingularValueGap":${joint.leadingSingularValueGap?.let { jnum(it) } ?: "null"},"leadingModeExplainedEnergyShare":${jnum(joint.leadingModeExplainedEnergyShare)},"uniquenessTolerance":${jnum(joint.uniquenessTolerance)},"dominantModeUnique":${joint.dominantModeUnique},"leftReference":${jarr(joint.leftReference.asIterable())},"sharedCoefficients":${jarr(joint.sharedCoefficients.asIterable())},"signLockPivotIndex":${joint.signLockPivotIndex},"signLockApplied":${joint.signLockApplied},"reconstructionResidualFrobenius":${jnum(joint.reconstructionResidualFrobenius)},"pairedRightImageNorm":${jnum(joint.pairedRightImageNorm)},"pairedRightGuardNorm":${jnum(joint.pairedRightGuardNorm)},"rightReferenceAboveSignalFloor":${joint.rightReferenceAboveSignalFloor},"pairedRightPhaseAlignment":${joint.pairedRightPhaseAlignment?.let { jnum(it) } ?: "null"},"pairedRightDimensionVerified":${joint.pairedRightDimensionVerified},"pairedRightDegenerateNorm":${joint.pairedRightDegenerateNorm},"pairedRightReference":$pairedRight},"pairs":$frozenPairs,"leftResidualGramMatrix":${jmatrix(frozenAudit.leftResidualGramMatrix)},"leftResidualNormalizedCorrelationMatrix":${jmatrix(frozenAudit.leftResidualCorrelationMatrix)},"leftMaximumAbsoluteOffDiagonalCorrelation":${jnum(frozenAudit.leftMaximumAbsoluteOffDiagonalCorrelation)},"rightResidualGramMatrix":${jmatrix(frozenAudit.rightResidualGramMatrix)},"rightResidualNormalizedCorrelationMatrix":${jmatrix(frozenAudit.rightResidualCorrelationMatrix)},"rightMaximumAbsoluteOffDiagonalCorrelation":${jnum(frozenAudit.rightMaximumAbsoluteOffDiagonalCorrelation)}},"sequentialCorrectionExpansionTrace":$expansionTrace,"smallestRitzPairs":$pairs}"""
+            """{"restart":${step.restart},"projectedDimension":${step.projectedDimension},"appendedCorrectionPairs":${step.appendedCorrectionPairs},"maximumRelativeChangeFromPreviousRestart":$change,"basisCheckpointAudits":${jBasisCheckpointAudits(step.basisCheckpointAudits)},"frozenBasisInnovation":{"basisDefinition":"each residual independently reorthogonalized against immutable copies of the same retained 12 left/right Ritz vectors; no residual correction is appended during this pass","correlationNormFloor":${jnum(frozenAudit.correlationNormFloor)},"maximumFrozenLeftProjectionLeakage":${jnum(frozenAudit.maximumFrozenLeftProjectionLeakage)},"maximumFrozenRightProjectionLeakage":${jnum(frozenAudit.maximumFrozenRightProjectionLeakage)},"columnAlignmentVerified":${frozenAudit.columnAlignmentVerified},"jointResidualSvdReference":{"svdConverged":${joint.svdConverged},"svdSweeps":${joint.svdSweeps},"leadingSingularValue":${jnum(joint.leadingSingularValue)},"secondSingularValue":${joint.secondSingularValue?.let { jnum(it) } ?: "null"},"leadingSingularValueGap":${joint.leadingSingularValueGap?.let { jnum(it) } ?: "null"},"leadingModeExplainedEnergyShare":${jnum(joint.leadingModeExplainedEnergyShare)},"uniquenessTolerance":${jnum(joint.uniquenessTolerance)},"dominantModeUnique":${joint.dominantModeUnique},"leftReference":${jarr(joint.leftReference.asIterable())},"sharedCoefficients":${jarr(joint.sharedCoefficients.asIterable())},"signLockPivotIndex":${joint.signLockPivotIndex},"signLockApplied":${joint.signLockApplied},"reconstructionResidualFrobenius":${jnum(joint.reconstructionResidualFrobenius)},"pairedRightImageNorm":${jnum(joint.pairedRightImageNorm)},"pairedRightGuardNorm":${jnum(joint.pairedRightGuardNorm)},"rightReferenceAboveSignalFloor":${joint.rightReferenceAboveSignalFloor},"pairedRightPhaseAlignment":${joint.pairedRightPhaseAlignment?.let { jnum(it) } ?: "null"},"pairedRightDimensionVerified":${joint.pairedRightDimensionVerified},"pairedRightDegenerateNorm":${joint.pairedRightDegenerateNorm},"pairedRightReference":$pairedRight},"pairs":$frozenPairs,"leftResidualGramMatrix":${jmatrix(frozenAudit.leftResidualGramMatrix)},"leftResidualNormalizedCorrelationMatrix":${jmatrix(frozenAudit.leftResidualCorrelationMatrix)},"leftMaximumAbsoluteOffDiagonalCorrelation":${jnum(frozenAudit.leftMaximumAbsoluteOffDiagonalCorrelation)},"rightResidualGramMatrix":${jmatrix(frozenAudit.rightResidualGramMatrix)},"rightResidualNormalizedCorrelationMatrix":${jmatrix(frozenAudit.rightResidualCorrelationMatrix)},"rightMaximumAbsoluteOffDiagonalCorrelation":${jnum(frozenAudit.rightMaximumAbsoluteOffDiagonalCorrelation)}},"sequentialCorrectionExpansionTrace":$expansionTrace,"smallestRitzPairs":$pairs}"""
         }
         return """{"rows":${d.rows},"columns":${d.columns},"startingSeed":${d.startingSeed},"requestedInitialKrylovPairs":${d.requestedInitialKrylovPairs},"actualInitialKrylovPairs":${d.actualInitialKrylovPairs},"requestedRestarts":${d.requestedRestarts},"actualRestarts":${d.actualRestarts},"retainedRitzPairs":${d.retainedRitzPairs},"maximumBasisOrthogonalityLeakage":${jnum(d.maximumBasisOrthogonalityLeakage)},"initialCompatibleLeftVectorNorm":${jnum(d.initialCompatibleLeftVectorNorm)},"rowSpacePreservedByConstruction":${d.rowSpacePreservedByConstruction},"initialization":"u0=normalize(A_C z); v1=normalize(A_C^T u0), u0 in range(A_C)","rightSpaceInvariant":"right vectors are A_C^T images or row-space combinations and A_C^T residuals; no numerical nullspace projector is assembled","method":"THICK_RESTARTED_TWO_SIDED_RESIDUAL_EXPANSION_WITH_FROZEN_BASIS_GRAM_AUDIT","operatorApplication":"direct A_C and A_C^T; no global A_C^T A_C formation","relativeResidualTolerance":${d.relativeResidualTolerance},"relativeStabilityTolerance":${d.relativeStabilityTolerance},"weakestRitzPairsConverged":${d.weakestRitzPairsConverged},"stableAcrossLastRestarts":${d.stableAcrossLastRestarts},"iterations":$history,"interpretation":"Frozen-basis innovation is measured independently for each retained pair against the same immutable retained bases before sequential corrections; Gram and normalized-correlation matrices show dependence among these innovations. Sequential expansion is reported separately. Correlations for innovations below correlationNormFloor are null. Existing two-sided residual and cross-restart stability gates are unchanged; no smallest-nonzero singular value is inferred unless both gates pass."}"""
     }
@@ -3599,6 +3655,40 @@ private fun jcombined54(d: Combined54Check): String {
             cThickRestartedGolubKahan.iterations
                 .filter { it.correctionExpansionTrace.isNotEmpty() }
                 .all { it.correctionExpansionTrace.size == 12 })
+        assertTrue("C shared basis auditor must cover all five checkpoints and both operator sides",
+            cThickRestartedGolubKahan.iterations.all { step ->
+                val checkpoints = step.basisCheckpointAudits.map { it.checkpoint }
+                val required = listOf(
+                    "KRYLOV_BASIS_AUGMENTATION",
+                    "PROJECTED_BIDIAGONALIZATION_AND_SVD",
+                    "RITZ_VECTOR_SELECTION_AND_ORDERING",
+                    "RETAINED_12_SMALLEST_RITZ_PAIRS"
+                )
+                checkpoints.containsAll(required) &&
+                    (if (step.restart < cThickRestartedGolubKahan.requestedRestarts)
+                        "NEXT_RESTART_SUBSPACE_RECONSTRUCTION" in checkpoints
+                    else "NEXT_RESTART_SUBSPACE_RECONSTRUCTION" !in checkpoints) &&
+                    step.basisCheckpointAudits.all { checkpoint ->
+                        checkpoint.left.originalRowCount == 3300 &&
+                            checkpoint.right.originalRowCount == N &&
+                            checkpoint.left.originalColumnCount > 0 &&
+                            checkpoint.right.originalColumnCount > 0 &&
+                            checkpoint.left.fixedTolerance.isFinite() &&
+                            checkpoint.right.fixedTolerance.isFinite() &&
+                            checkpoint.left.preOrthogonalityDefectFrobenius.isFinite() &&
+                            checkpoint.left.postOrthogonalityDefectFrobenius.isFinite() &&
+                            checkpoint.right.preOrthogonalityDefectFrobenius.isFinite() &&
+                            checkpoint.right.postOrthogonalityDefectFrobenius.isFinite() &&
+                            checkpoint.left.rankDropCount == checkpoint.left.preCleaningRank - checkpoint.left.postCleaningRank &&
+                            checkpoint.right.rankDropCount == checkpoint.right.preCleaningRank - checkpoint.right.postCleaningRank &&
+                            checkpoint.left.rankCollapsedToZero ==
+                                (checkpoint.left.preCleaningRank > 0 && checkpoint.left.postCleaningRank == 0) &&
+                            checkpoint.right.rankCollapsedToZero ==
+                                (checkpoint.right.preCleaningRank > 0 && checkpoint.right.postCleaningRank == 0) &&
+                            checkpoint.left.rankIncreaseAnomaly == (checkpoint.left.rankDropCount < 0) &&
+                            checkpoint.right.rankIncreaseAnomaly == (checkpoint.right.rankDropCount < 0)
+                    }
+            })
         assertTrue("C frozen-basis audit must independently trace all 12 retained pairs",
             cThickRestartedGolubKahan.iterations.all {
                 val audit = it.frozenBasisInnovationAudit
