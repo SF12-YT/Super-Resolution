@@ -986,7 +986,9 @@ private data class ModularPrimeRank(
             val error = leftMatrix[row][col] - reconstructed
             reconstructionSquared += error * error
         }
-        require(rightMatrix[0].size == coefficients.size) { "Right matrix/shared coefficient dimension mismatch" }
+        val pairedRightDimensionVerified =
+            rightColumns.size == coefficients.size && rightColumns.all { it.size == rightRows }
+        require(pairedRightDimensionVerified) { "R.cols must equal c_shared.size before R*c_shared" }
         val rightImage = DoubleArray(rightRows)
         for (col in coefficients.indices) axpy(rightImage, coefficients[col], rightColumns[col])
         val rightImageNorm = norm(rightImage)
@@ -1002,7 +1004,7 @@ private data class ModularPrimeRank(
             dominantModeUnique = dominantModeUnique, leftReference = leftReference,
             sharedCoefficients = coefficients, signLockPivotIndex = pivotIndex, signLockApplied = signLockApplied,
             reconstructionResidualFrobenius = sqrt(reconstructionSquared), pairedRightImageNorm = rightImageNorm,
-            pairedRightGuardNorm = rightGuardNorm, pairedRightDimensionVerified = rightMatrix[0].size == coefficients.size,
+            pairedRightGuardNorm = rightGuardNorm, pairedRightDimensionVerified = pairedRightDimensionVerified,
             pairedRightDegenerateNorm = rightDegenerate, pairedRightReference = pairedRight
         )
     }
