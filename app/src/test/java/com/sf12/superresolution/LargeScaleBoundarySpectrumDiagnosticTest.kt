@@ -1014,6 +1014,36 @@ private data class ModularPrimeRank(
         return scaledDot.coerceIn(-1.0, 1.0)
     }
 
+    private fun signedRitzCouplingCosines(
+        vector: DoubleArray,
+        ritzPairs: List<LiftedSingularRitz>,
+        leftSide: Boolean
+    ): List<Double?> = ritzPairs.map { pair ->
+        stableDiagnosticCosine(vector, if (leftSide) pair.leftVector else pair.rightVector)
+    }
+
+    private fun candidateRitzCouplingAudit(
+        sourceSide: String,
+        sourceCandidate: DoubleArray,
+        sourceIsRight: Boolean,
+        pairedImageBeforeMgs: DoubleArray,
+        pairedImageAfterMgs: DoubleArray,
+        rawLeftResidual: DoubleArray,
+        rawRightResidual: DoubleArray,
+        weakestRitzPairs: List<LiftedSingularRitz>
+    ): CandidateRitzCouplingAudit = CandidateRitzCouplingAudit(
+        weakestRitzPairIndices = IntArray(weakestRitzPairs.size) { it },
+        sourceCandidateSide = if (sourceIsRight) "RIGHT" else "LEFT",
+        pairedImageSide = if (sourceIsRight) "LEFT" else "RIGHT",
+        rawLeftResidualCosines = signedRitzCouplingCosines(rawLeftResidual, weakestRitzPairs, true),
+        rawRightResidualCosines = signedRitzCouplingCosines(rawRightResidual, weakestRitzPairs, false),
+        sourceCandidateCosines = signedRitzCouplingCosines(sourceCandidate, weakestRitzPairs, !sourceIsRight),
+        pairedImageBeforeMgsCosines =
+            signedRitzCouplingCosines(pairedImageBeforeMgs, weakestRitzPairs, sourceIsRight),
+        pairedImageAfterMgsCosines =
+            signedRitzCouplingCosines(pairedImageAfterMgs, weakestRitzPairs, sourceIsRight)
+    )
+
     /**
      * Strict two-pass MGS for projection diagnostics. A column is rejected when
      * its post-orthogonalization norm is at most 1e-12 of its original norm.
@@ -1294,6 +1324,16 @@ private data class ModularPrimeRank(
     private data class LiftedSingularRitz(
         val check: SingularRitzCheck, val leftVector: DoubleArray, val rightVector: DoubleArray
     )
+    private data class CandidateRitzCouplingAudit(
+        val weakestRitzPairIndices: IntArray,
+        val sourceCandidateSide: String,
+        val pairedImageSide: String,
+        val rawLeftResidualCosines: List<Double?>,
+        val rawRightResidualCosines: List<Double?>,
+        val sourceCandidateCosines: List<Double?>,
+        val pairedImageBeforeMgsCosines: List<Double?>,
+        val pairedImageAfterMgsCosines: List<Double?>
+    )
     private data class CorrectionExpansionAttempt(
         val sourceSide: String,
         val sourceResidualInnovationNorm: Double,
@@ -1301,7 +1341,8 @@ private data class ModularPrimeRank(
         val pairedImageInnovationNormAfterOrthogonalization: Double,
         val pairedImageInnovationFraction: Double,
         val pairedBasisOrthogonalityLeakage: Double,
-        val accepted: Boolean
+        val accepted: Boolean,
+        val candidateRitzCoupling: CandidateRitzCouplingAudit? = null
     )
     private data class CorrectionExpansionTrace(
         val retainedPairIndex: Int,
@@ -2188,7 +2229,10 @@ private data class ModularPrimeRank(
                     weakestRawRightResidualPreviousCorrectionCosine =
                         stableDiagnosticCosine(previousAcceptedRightCorrection, rRight)
                 }
-                val rawLeftResidualForDiagnostics = if (retainedIndex == 0) rLeft.copyOf() else null
+                val rawLeftResidualForCoupling = rLeft.copyOf()
+                val rawRightResidualForCoupling = rRight.copyOf()
+                val rawLeftResidualForDiagnostics =
+                    if (retainedIndex == 0) rawLeftResidualForCoupling.copyOf() else null
                 maximumLeakage = max(maximumLeakage, reorthogonalize(rLeft, restartedLeft))
                 maximumLeakage = max(maximumLeakage, reorthogonalize(rRight, restartedRight))
                 if (retainedIndex == 0) {
@@ -2212,6 +2256,7 @@ private data class ModularPrimeRank(
                 if (nr >= nl && nr > INTER_RESTART_VECTOR_NORM_FLOOR && nr.isFinite()) {
                     val candidateRight = scale(rRight, 1.0 / nr)
                     val candidateLeft = sparseMeasurementApply(rows, candidateRight)
+                    val candidateLeftBeforeMgsForCoupling = candidateLeft.copyOf()
                     val pairedImageNorm = norm(candidateLeft)
                     val pairedLeakage = reorthogonalize(candidateLeft, restartedLeft)
                     maximumLeakage = max(maximumLeakage, pairedLeakage)
@@ -2221,7 +2266,17 @@ private data class ModularPrimeRank(
                     val accepted = candidateLeftNorm > INTER_RESTART_VECTOR_NORM_FLOOR && candidateLeftNorm.isFinite()
                     attempts += CorrectionExpansionAttempt(
                         "RIGHT_RESIDUAL_A_C", nr, pairedImageNorm, candidateLeftNorm,
-                        pairedImageFraction, pairedLeakage, accepted
+                        pairedImageFraction, pairedLeakage, accepted,
+                        candidateRitzCoupling = candidateRitzCouplingAudit(
+                            sourceSide = "RIGHT_RESIDUAL_A_C",
+                            sourceCandidate = candidateRight,
+                            sourceIsRight = true,
+                            pairedImageBeforeMgs = candidateLeftBeforeMgsForCoupling,
+                            pairedImageAfterMgs = candidateLeft,
+                            rawLeftResidual = rawLeftResidualForCoupling,
+                            rawRightResidual = rawRightResidualForCoupling,
+                            weakestRitzPairs = currentWeakestLifted
+                        )
                     )
                     if (accepted) {
                         rightCorrection = candidateRight
@@ -2231,6 +2286,7 @@ private data class ModularPrimeRank(
                 if (leftCorrection == null && nl > INTER_RESTART_VECTOR_NORM_FLOOR && nl.isFinite()) {
                     val candidateLeft = scale(rLeft, 1.0 / nl)
                     val candidateRight = sparseMeasurementAdjoint(rows, candidateLeft, columnCount)
+                    val candidateRightBeforeMgsForCoupling = candidateRight.copyOf()
                     if (retainedIndex == 0) {
                         val previousCorrection = previousAcceptedRightCorrection
                         if (previousCorrection != null && previousCorrection.size == columnCount) {
@@ -2428,7 +2484,17 @@ private data class ModularPrimeRank(
                     val accepted = candidateRightNorm > INTER_RESTART_VECTOR_NORM_FLOOR && candidateRightNorm.isFinite()
                     attempts += CorrectionExpansionAttempt(
                         "LEFT_RESIDUAL_A_C_TRANSPOSE", nl, pairedImageNorm, candidateRightNorm,
-                        pairedImageFraction, pairedLeakage, accepted
+                        pairedImageFraction, pairedLeakage, accepted,
+                        candidateRitzCoupling = candidateRitzCouplingAudit(
+                            sourceSide = "LEFT_RESIDUAL_A_C_TRANSPOSE",
+                            sourceCandidate = candidateLeft,
+                            sourceIsRight = false,
+                            pairedImageBeforeMgs = candidateRightBeforeMgsForCoupling,
+                            pairedImageAfterMgs = candidateRight,
+                            rawLeftResidual = rawLeftResidualForCoupling,
+                            rawRightResidual = rawRightResidualForCoupling,
+                            weakestRitzPairs = currentWeakestLifted
+                        )
                     )
                     if (accepted) {
                         leftCorrection = candidateLeft
@@ -4485,6 +4551,8 @@ private data class Combined54Check(
     private fun jnum(x:Double)=if(x.isFinite())java.lang.Double.toString(x) else "null"
     private fun jstr(s:String)="\""+s+"\""
     private fun jarr(values:Iterable<Double>)=values.joinToString(prefix="[",postfix="]"){jnum(it)}
+    private fun jnullablearr(values: Iterable<Double?>) =
+        values.joinToString(prefix = "[", postfix = "]") { it?.let { value -> jnum(value) } ?: "null" }
     private fun jweak(w:Weak,lambdaMax:Double):String {
         val modes=(0..K).joinToString(prefix="[",postfix="]"){i->
             val nearZero = abs(w.values[i]) <= lambdaMax * EIGEN_NEAR_ZERO_RELATIVE_OPERATOR_THRESHOLD
@@ -4889,6 +4957,31 @@ private fun jcombined54(d: Combined54Check): String {
             "EXPLORATORY_NOT_GATE_3", cThickRestartedGolubKahanExploratory.executionMode)
         assertTrue("exploratory run must retain observed invariant failures as telemetry",
             cThickRestartedGolubKahanExploratory.exploratoryInvariantFailures.isNotEmpty())
+        assertTrue("exploratory weakest Ritz pairs must retain both residual sides",
+            cThickRestartedGolubKahanExploratory.iterations.all { step ->
+                step.smallestRitzPairs.size == 8 && step.smallestRitzPairs.all { pair ->
+                    pair.leftResidualNorm.isFinite() && pair.rightResidualNorm.isFinite() &&
+                        pair.relativeTwoSidedResidual.isFinite()
+                }
+            })
+        assertTrue("every candidate attempt must report signed coupling to all eight weakest Ritz pairs",
+            cThickRestartedGolubKahanExploratory.iterations
+                .flatMap { step -> step.correctionExpansionTrace.flatMap { it.attempts } }
+                .all { attempt ->
+                    val audit = attempt.candidateRitzCoupling
+                    audit != null &&
+                        audit.weakestRitzPairIndices.contentEquals(IntArray(8) { it }) &&
+                        audit.rawLeftResidualCosines.size == 8 &&
+                        audit.rawRightResidualCosines.size == 8 &&
+                        audit.sourceCandidateCosines.size == 8 &&
+                        audit.pairedImageBeforeMgsCosines.size == 8 &&
+                        audit.pairedImageAfterMgsCosines.size == 8 &&
+                        listOf(
+                            audit.rawLeftResidualCosines, audit.rawRightResidualCosines,
+                            audit.sourceCandidateCosines, audit.pairedImageBeforeMgsCosines,
+                            audit.pairedImageAfterMgsCosines
+                        ).all { values -> values.all { it == null || it.isFinite() } }
+                })
         assertTrue("exploratory expansion counts must describe actual appended basis vectors",
             cThickRestartedGolubKahanExploratory.iterations.all { step ->
                 step.actualLeftVectorsAppended >= 0 && step.actualRightVectorsAppended >= 0 &&
@@ -4915,8 +5008,29 @@ private fun jcombined54(d: Combined54Check): String {
         ) { step ->
             val weakest = step.smallestRitzPairs.joinToString(prefix = "[", postfix = "]") { pair ->
                 "{\"singularValueRitz\":${jnum(pair.singularValueRitz)}," +
+                    "\"leftResidualNorm\":${jnum(pair.leftResidualNorm)}," +
+                    "\"rightResidualNorm\":${jnum(pair.rightResidualNorm)}," +
                     "\"relativeTwoSidedResidual\":${jnum(pair.relativeTwoSidedResidual)}}"
             }
+            val candidateCouplings = step.correctionExpansionTrace.flatMap { trace ->
+                trace.attempts.map { attempt ->
+                    val auditJson = attempt.candidateRitzCoupling?.let { audit ->
+                        val indices = audit.weakestRitzPairIndices.joinToString(prefix = "[", postfix = "]")
+                        "{\"weakestRitzPairIndices\":$indices," +
+                            "\"sourceCandidateSide\":${jstr(audit.sourceCandidateSide)}," +
+                            "\"pairedImageSide\":${jstr(audit.pairedImageSide)}," +
+                            "\"rawLeftResidualCosines\":${jnullablearr(audit.rawLeftResidualCosines)}," +
+                            "\"rawRightResidualCosines\":${jnullablearr(audit.rawRightResidualCosines)}," +
+                            "\"sourceCandidateCosines\":${jnullablearr(audit.sourceCandidateCosines)}," +
+                            "\"pairedImageBeforeMgsCosines\":${jnullablearr(audit.pairedImageBeforeMgsCosines)}," +
+                            "\"pairedImageAfterMgsCosines\":${jnullablearr(audit.pairedImageAfterMgsCosines)}}"
+                    } ?: "null"
+                    "{\"retainedPairIndex\":${trace.retainedPairIndex}," +
+                        "\"sourceSide\":${jstr(attempt.sourceSide)}," +
+                        "\"accepted\":${attempt.accepted}," +
+                        "\"ritzCoupling\":$auditJson}"
+                }
+            }.joinToString(prefix = "[", postfix = "]")
             "{\"restart\":${step.restart},\"projectedDimension\":${step.projectedDimension}," +
                 "\"actualLeftVectorsAppended\":${step.actualLeftVectorsAppended}," +
                 "\"actualRightVectorsAppended\":${step.actualRightVectorsAppended}," +
@@ -4943,6 +5057,7 @@ private fun jcombined54(d: Combined54Check): String {
                     (step.acceptedRightCorrectionRetainedComplementFraction?.let { jnum(it) } ?: "null") + "," +
                 "\"maximumRelativeChangeFromPreviousRestart\":" +
                 (step.maximumRelativeChangeFromPreviousRestart?.let { jnum(it) } ?: "null") +
+                ",\"candidateToWeakestRitzCoupling\":$candidateCouplings" +
                 ",\"ritzContinuity\":" +
                 (step.ritzContinuityAudit?.let { audit ->
                     fun sideJson(side: RitzContinuitySideAudit): String {
