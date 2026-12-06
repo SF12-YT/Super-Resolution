@@ -4705,6 +4705,40 @@ private fun jcombined54(d: Combined54Check): String {
         )
         val cMeasurementRows = measurementRows(Mode.C_INTERIOR, fields).flatten()
         val cGolubKahan = golubKahanDiagnostic(cMeasurementRows, N, steps = 256)
+        val cThickRestartedGolubKahanExploratory = thickRestartedGolubKahanDiagnosticCore(
+            cMeasurementRows, N, initialKrylovPairs = 72, restartCount = 5,
+            retainedPairs = 12, reportedWeakPairs = 8,
+            invariantFailurePolicy = RestartInvariantFailurePolicy.EXPLORATORY_NON_FATAL
+        )
+        assertEquals("exploratory telemetry must be explicitly non-gating",
+            "EXPLORATORY_NOT_GATE_3", cThickRestartedGolubKahanExploratory.executionMode)
+        assertTrue("exploratory run must retain observed invariant failures as telemetry",
+            cThickRestartedGolubKahanExploratory.exploratoryInvariantFailures.isNotEmpty())
+        assertTrue("exploratory expansion counts must describe actual appended basis vectors",
+            cThickRestartedGolubKahanExploratory.iterations.all { step ->
+                step.actualLeftVectorsAppended >= 0 && step.actualRightVectorsAppended >= 0 &&
+                    step.preparedLeftBasisSize >= 0 && step.preparedRightBasisSize >= 0
+            })
+        val exploratoryRestartJson = cThickRestartedGolubKahanExploratory.iterations.joinToString(
+            prefix = "[", postfix = "]"
+        ) { step ->
+            val weakest = step.smallestRitzPairs.joinToString(prefix = "[", postfix = "]") { pair ->
+                "{\"singularValueRitz\":${jnum(pair.singularValueRitz)}," +
+                    "\"relativeTwoSidedResidual\":${jnum(pair.relativeTwoSidedResidual)}}"
+            }
+            "{\"restart\":${step.restart},\"projectedDimension\":${step.projectedDimension}," +
+                "\"actualLeftVectorsAppended\":${step.actualLeftVectorsAppended}," +
+                "\"actualRightVectorsAppended\":${step.actualRightVectorsAppended}," +
+                "\"preparedLeftBasisSize\":${step.preparedLeftBasisSize}," +
+                "\"preparedRightBasisSize\":${step.preparedRightBasisSize}," +
+                "\"maximumRelativeChangeFromPreviousRestart\":" +
+                (step.maximumRelativeChangeFromPreviousRestart?.let { jnum(it) } ?: "null") +
+                ",\"weakestRitzPairs\":$weakest}"
+        }
+        println("SR_ABC_3072_EXPLORATORY_NOT_GATE_3=$exploratoryRestartJson")
+        println("SR_ABC_3072_EXPLORATORY_INVARIANT_FAILURE_COUNT=" +
+            cThickRestartedGolubKahanExploratory.exploratoryInvariantFailures.size)
+
         val cThickRestartedGolubKahan = thickRestartedGolubKahanDiagnostic(
             cMeasurementRows, N, initialKrylovPairs = 72, restartCount = 5,
             retainedPairs = 12, reportedWeakPairs = 8
