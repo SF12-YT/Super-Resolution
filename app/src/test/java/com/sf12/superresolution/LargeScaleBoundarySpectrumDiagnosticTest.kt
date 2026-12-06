@@ -5099,7 +5099,9 @@ private fun jcombined54(d: Combined54Check): String {
                         spectrum.columnCount == 12 &&
                         spectrum.singularValuesDescending.size == 12 &&
                         spectrum.singularValuesDescending.all { it.isFinite() && it >= 0.0 } &&
-                        spectrum.singularValuesDescending.zipWithNext().all { (a, b) -> a >= b } &&
+                        (1 until spectrum.singularValuesDescending.size).all { index ->
+                            spectrum.singularValuesDescending[index - 1] >= spectrum.singularValuesDescending[index]
+                        } &&
                         (spectrum.effectiveNumericalRank == null ||
                             spectrum.effectiveNumericalRank in 0..12) &&
                         (spectrum.rankSensitivityNumericalRanks == null ||
