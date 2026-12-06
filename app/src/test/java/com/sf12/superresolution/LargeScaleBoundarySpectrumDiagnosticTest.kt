@@ -3287,6 +3287,32 @@ private fun jcombined54(d: Combined54Check): String {
     }.joinToString(prefix="[",postfix="]")
 
     @Test
+    fun `joint residual SVD returns null right reference for zero paired image`() {
+        val audit = jointResidualSvdReference(
+            leftColumns = listOf(
+                doubleArrayOf(1.0, 0.0),
+                doubleArrayOf(0.0, 0.5)
+            ),
+            rightColumns = listOf(
+                doubleArrayOf(0.0, 0.0, 0.0),
+                doubleArrayOf(0.0, 0.0, 0.0)
+            ),
+            rightSignalNormFloor = 1e-12
+        )
+
+        assertTrue("right dimensions must be verified before multiplication",
+            audit.pairedRightDimensionVerified)
+        assertTrue("zero paired image must be below the floating-point guard",
+            audit.pairedRightDegenerateNorm)
+        assertEquals(0.0, audit.pairedRightImageNorm, 0.0)
+        assertTrue("degenerate right reference must be null",
+            audit.pairedRightReference == null)
+        assertTrue("phase alignment must be null when no right reference exists",
+            audit.pairedRightPhaseAlignment == null)
+        assertTrue("zero right signal must not clear the absolute signal floor",
+            !audit.rightReferenceAboveSignalFloor)
+    }
+    @Test
     fun `3072 variable ABC spatial motion spectrum and CG diagnostic`() {
         val fields=sharedFields()
         val tr=Random(SEED)
