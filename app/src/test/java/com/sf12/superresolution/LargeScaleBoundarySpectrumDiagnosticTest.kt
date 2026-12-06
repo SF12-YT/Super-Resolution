@@ -3676,7 +3676,7 @@ private fun jcombined54(d: Combined54Check): String {
             reference = e1.copyOf(),
             rowCount = 4
         )
-        assertEquals(1, audit.retainedRank)
+        assertEquals(2, audit.retainedRank)
         assertEquals(1.0, audit.etaAlignment, 1e-12)
         assertEquals(1.0, audit.etaResidual, 1e-12)
         assertEquals(2, audit.principalAnglesRadians.size)
