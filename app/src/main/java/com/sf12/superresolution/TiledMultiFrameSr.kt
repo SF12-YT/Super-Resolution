@@ -8,6 +8,7 @@ import android.graphics.BitmapRegionDecoder
 import android.graphics.Matrix
 import android.graphics.Rect
 import android.net.Uri
+import android.util.Log
 import android.os.ParcelFileDescriptor
 import java.io.BufferedOutputStream
 import java.io.Closeable
@@ -20,12 +21,25 @@ import java.util.zip.Deflater
 import java.util.zip.DeflaterOutputStream
 import kotlin.math.*
 
+private const val GPU_DIAGNOSTIC_TAG = "SR_GPU_DIAG"
+
 internal data class SrFrame(
     val uri: Uri, val rawWidth: Int, val rawHeight: Int, val orientation: Int,
     val width: Int, val height: Int, val thumbnail: Bitmap
 )
 internal data class SrShift(val dx: Float, val dy: Float, val score: Float, val accepted: Boolean, val rotationDegrees: Float = 0f, val scale: Float = 1f, val localConfidence: Float = 1f, val inliers: Int = 0)
-internal data class SrSummary(val width: Int, val height: Int, val accepted: Int, val total: Int, val reference: Int, val shifts: List<SrShift>, val backend: String)
+internal data class SrSummary(
+    val width: Int,
+    val height: Int,
+    val accepted: Int,
+    val total: Int,
+    val reference: Int,
+    val shifts: List<SrShift>,
+    val backend: String,
+    val subpixelPhasesCovered: Int,
+    val subpixelPhaseCount: Int,
+    val regionalPhaseCoverage: List<Int> = emptyList()
+)
 
 internal object TiledMultiFrameSr {
     private const val BAND_HEIGHT = 48
@@ -40,26 +54,80 @@ internal object TiledMultiFrameSr {
         val oh = Math.multiplyExact(h, scale)
 
         progress("Finding the sharpest reference and aligning the burst…")
-        val alignments = analyse(resolver, frames, progress)
+        val referenceOnly = mode == ReconstructionMode.REFERENCE_ONLY
+        val upscaledAlignment = mode == ReconstructionMode.UPSCALED_ALIGNMENT ||
+            mode == ReconstructionMode.UPSCALED_ALIGNMENT_BACK_PROJECTION
+        val extendedBackProjection = mode == ReconstructionMode.EXTENDED_BACK_PROJECTION ||
+            mode == ReconstructionMode.UPSCALED_ALIGNMENT_BACK_PROJECTION
+        val alignmentScale = if (upscaledAlignment) 2 else 1
+        val denseFlow = mode != ReconstructionMode.GLOBAL_ONLY && !referenceOnly
+        val alignments = analyse(resolver, frames, denseFlow, !referenceOnly, alignmentScale, progress)
         val accepted = alignments.indices.filter { alignments[it].accepted }
-        require(accepted.size >= 2) { "Only ${accepted.size} frames aligned reliably. Try a steadier burst." }
-
-        // Keep reconstruction on the CPU while the GLES backend is under investigation.
-        // The two CPU methods remain selectable so the output-centric gather can be compared
-        // against the previous scatter implementation on exactly the same input burst.
-        val useGather = mode == ReconstructionMode.ADAPTIVE_GATHER
-        val gpu: Gles31SplatBackend? = null
-        val backendName = if (useGather) {
-            "CPU · tile-motion gather + 2-pass back-projection"
-        } else {
-            "CPU · original bilinear scatter baseline"
+        require(accepted.size >= if (referenceOnly) 1 else 2) {
+            "Only ${accepted.size} frames aligned reliably. Try a steadier burst."
         }
+
+        val useGather = mode == ReconstructionMode.ADAPTIVE_GATHER ||
+            mode == ReconstructionMode.GLOBAL_ONLY ||
+            mode == ReconstructionMode.UPSCALED_ALIGNMENT ||
+            mode == ReconstructionMode.EXTENDED_BACK_PROJECTION ||
+            mode == ReconstructionMode.UPSCALED_ALIGNMENT_BACK_PROJECTION
+        val useLanczos = mode == ReconstructionMode.LANCZOS3_FUSION
+        val useFloatFusion = useGather || useLanczos
         val referenceIndex = alignments.first().referenceIndex
-        val processingOrder = listOf(referenceIndex) + accepted.filter { it != referenceIndex }
+        var gpuFallbackReason: String? = null
+        var gpu: Gles31GatherBackend? = if (useGather && !referenceOnly) {
+            Gles31GatherBackend.createOrNull()
+        } else null
+        if (useGather && !referenceOnly && gpu == null) {
+            gpuFallbackReason = Gles31GatherBackend.lastInitialisationError ?: "GPU context unavailable"
+            GpuDiagnosticLog.i(GPU_DIAGNOSTIC_TAG, "GPU_BACKEND_UNAVAILABLE reason=$gpuFallbackReason")
+        }
+        if (gpu != null && !gpu.canHandleBand(ow, min(BAND_HEIGHT, oh))) {
+            gpu.close()
+            gpu = null
+            gpuFallbackReason = "output band exceeds GPU storage limits"
+            GpuDiagnosticLog.i(GPU_DIAGNOSTIC_TAG, "GPU_BACKEND_UNAVAILABLE reason=$gpuFallbackReason")
+        }
+        if (gpu != null) {
+            GpuDiagnosticLog.i(GPU_DIAGNOSTIC_TAG, "GPU_BACKEND_ACTIVE=GLES31_GATHER")
+        }
+        val backendName = when {
+            gpu != null && mode == ReconstructionMode.GLOBAL_ONLY ->
+                "GPU · global ORB/ECC + adaptive gather + CPU back-projection"
+            gpu != null && extendedBackProjection ->
+                "GPU · adaptive gather HR initial estimate + 8-frame / 3-pass CPU back-projection"
+            gpu != null && upscaledAlignment ->
+                "GPU · 2× alignment working grid + adaptive gather + 4-frame / 2-pass CPU back-projection"
+            gpu != null ->
+                "GPU · motion-aware adaptive gather + CPU back-projection"
+            mode == ReconstructionMode.REFERENCE_ONLY ->
+                "DIAGNOSTIC · reference-only bilinear"
+            mode == ReconstructionMode.GLOBAL_ONLY ->
+                "CPU · global ORB/ECC + adaptive gather + CPU back-projection" +
+                    (gpuFallbackReason?.let { " · GPU fallback: $it" } ?: "")
+            mode == ReconstructionMode.ADAPTIVE_GATHER ->
+                "CPU · motion-aware adaptive gather + 4-frame / 2-pass back-projection" +
+                    (gpuFallbackReason?.let { " · GPU fallback: $it" } ?: "")
+            mode == ReconstructionMode.UPSCALED_ALIGNMENT ->
+                "CPU/GPU · 2× alignment working grid + adaptive gather + 4-frame / 2-pass back-projection" +
+                    (gpuFallbackReason?.let { " · GPU fallback: $it" } ?: "")
+            mode == ReconstructionMode.EXTENDED_BACK_PROJECTION ->
+                "CPU/GPU · adaptive gather HR initial estimate + 8-frame / 3-pass back-projection" +
+                    (gpuFallbackReason?.let { " · GPU fallback: $it" } ?: "")
+            mode == ReconstructionMode.UPSCALED_ALIGNMENT_BACK_PROJECTION ->
+                "CPU/GPU · 2× alignment working grid + HR gather initial estimate + 8-frame / 3-pass back-projection" +
+                    (gpuFallbackReason?.let { " · GPU fallback: $it" } ?: "")
+            mode == ReconstructionMode.LANCZOS3_FUSION ->
+                "CPU · subpixel Lanczos-3 RGB resampling + weighted fusion · no back-projection"
+            else -> "CPU · corrected bilinear scatter"
+        }
+        val processingOrder = if (referenceOnly) listOf(referenceIndex)
+            else listOf(referenceIndex) + accepted.filter { it != referenceIndex }
         val backProjectionIndices = if (useGather) {
             (listOf(referenceIndex) + accepted.filter { it != referenceIndex }
                 .sortedByDescending { alignments[it].score * alignments[it].motion.averageConfidence })
-                .take(4).toSet()
+                .take(if (extendedBackProjection) 8 else 4).toSet()
         } else emptySet()
         progress("Alignment complete · $backendName")
         val handles = ArrayList<Handle>()
@@ -78,8 +146,8 @@ internal object TiledMultiFrameSr {
             }
 
             val maxBandPixels = ow * min(BAND_HEIGHT, oh)
-            var cpuSums: IntArray? = if (gpu == null && !useGather) IntArray(maxBandPixels * 4) else null
-            var gatherSums: FloatArray? = if (gpu == null && useGather) FloatArray(maxBandPixels * 4) else null
+            var cpuSums: IntArray? = if (gpu == null && !useFloatFusion) IntArray(maxBandPixels * 4) else null
+            var gatherSums: FloatArray? = if (gpu == null && useFloatFusion) FloatArray(maxBandPixels * 4) else null
             val encoder = StreamingPngEncoder(output, ow, oh)
             try {
                 var bandY = 0
@@ -87,8 +155,13 @@ internal object TiledMultiFrameSr {
                     val bandH = min(BAND_HEIGHT, oh - bandY)
                     val bandPixels = ow * bandH
                     if (gpu != null) {
-                        gpu.beginBand(ow, bandH)
-                    } else if (useGather) {
+                        try {
+                            gpu.beginBand(ow, bandH)
+                        } catch (error: Throwable) {
+                            GpuDiagnosticLog.e(GPU_DIAGNOSTIC_TAG, "RUNTIME_BEGIN_BAND", error)
+                            throw error
+                        }
+                    } else if (useFloatFusion) {
                         val sums = gatherSums!!
                         if (sums.size < bandPixels * 4) gatherSums = FloatArray(bandPixels * 4) else sums.fill(0f)
                     } else {
@@ -104,51 +177,105 @@ internal object TiledMultiFrameSr {
                         val shift = alignments[i]
                         val minimumMotionY = shift.motion.minDy
                         val maximumMotionY = shift.motion.maxDy
-                        val sy0 = (floor((bandY - 1f) / scale + minimumMotionY).toInt() - 2).coerceIn(0, h - 1)
-                        val sy1 = (ceil((bandY + bandH).toFloat() / scale + maximumMotionY).toInt() + 2).coerceIn(sy0 + 1, h)
+                        val sy0: Int
+                        val sy1: Int
+                        if (useLanczos) {
+                            // Lanczos-3 needs taps floor(y)-2 through floor(y)+3.
+                            // Decode a full-image source band that contains those taps for
+                            // every output row after accounting for the motion-field bounds.
+                            val firstReferenceY = SrPixelGeometry.outputToSourceCoordinate(bandY.toFloat(), scale)
+                            val lastReferenceY = SrPixelGeometry.outputToSourceCoordinate((bandY + bandH - 1).toFloat(), scale)
+                            sy0 = (floor(firstReferenceY + minimumMotionY).toInt() - 2).coerceIn(0, h - 1)
+                            sy1 = (floor(lastReferenceY + maximumMotionY).toInt() + 4).coerceIn(sy0 + 1, h)
+                        } else {
+                            sy0 = (floor((bandY - 1f) / scale + minimumMotionY).toInt() - 2).coerceIn(0, h - 1)
+                            sy1 = (ceil((bandY + bandH).toFloat() / scale + maximumMotionY).toInt() + 2).coerceIn(sy0 + 1, h)
+                        }
                         val region = decodeBand(handles[i], sy0, sy1)
-                        val input = IntArray(region.width * region.height)
-                        region.getPixels(input, 0, region.width, 0, 0, region.width, region.height)
+                        // The GPU gather consumes the Bitmap directly. Only materialise
+                        // a CPU pixel array for the reference fallback and frames retained
+                        // by CPU back-projection, rather than copying every imported frame.
+                        val needsCpuPixels = gpu == null || i == referenceIndex || i in backProjectionIndices
+                        val input = if (needsCpuPixels) {
+                            IntArray(region.width * region.height).also {
+                                region.getPixels(it, 0, region.width, 0, 0, region.width, region.height)
+                            }
+                        } else null
 
-                        if (i == alignments.first().referenceIndex) {
-                            basePixels = input
+                        if (i == referenceIndex) {
+                            basePixels = input ?: error("Reference pixels were not retained.")
                             baseY = sy0
                             if (useGather) {
-                                referenceStats = AdaptiveGatherReconstruction.buildReferenceStats(
-                                    input, region.width, region.height, sy0, bandY, bandH, ow, scale
-                                )
+                                if (gpu != null) {
+                                    try {
+                                        gpu.prepareReferenceStats(region, sy0, bandY, scale, w, h)
+                                    } catch (error: Throwable) {
+                                        GpuDiagnosticLog.e(GPU_DIAGNOSTIC_TAG, "RUNTIME_PREPARE_REFERENCE_STATS", error)
+                                        throw error
+                                    }
+                                } else {
+                                    referenceStats = AdaptiveGatherReconstruction.buildReferenceStats(
+                                        input, region.width, region.height, sy0, bandY, bandH, ow, scale
+                                    )
+                                }
                             }
                         }
 
-                        if (gpu != null) {
-                            gpu.accumulate(region, sy0, bandY, scale, shift.dx, shift.dy, frameWeight(shift))
+                        if (referenceOnly) {
+                            // The baseline deliberately bypasses registration, fusion and back-projection.
+                        } else if (gpu != null) {
+                            try {
+                                gpu.accumulateFrame(
+                                    region, sy0, bandY, scale, w, h, frameWeight(shift),
+                                    i == referenceIndex, shift.motion.toGpuGrid(),
+                                    shift.motion.gpuGridColumns, shift.motion.gpuGridRows,
+                                    shift.motion.gpuPreviewWidth, shift.motion.gpuPreviewHeight
+                                )
+                            } catch (error: Throwable) {
+                                GpuDiagnosticLog.e(GPU_DIAGNOSTIC_TAG, "RUNTIME_ACCUMULATE_FRAME", error)
+                                throw error
+                            }
                         } else if (useGather) {
                             AdaptiveGatherReconstruction.accumulateFrame(
-                                input, region.width, region.height, sy0, bandY, ow, bandH, scale,
+                                input ?: error("CPU gather pixels were not decoded."), region.width, region.height, sy0, bandY, ow, bandH, scale,
                                 shift.dx, shift.dy, frameWeight(shift),
                                 i == alignments.first().referenceIndex,
                                 referenceStats ?: error("Reference statistics were not prepared."),
                                 gatherSums!!,
                                 shift.motion
                             )
+                        } else if (useLanczos) {
+                            Lanczos3Reconstruction.accumulateFrame(
+                                input ?: error("Lanczos fusion pixels were not decoded."),
+                                region.width, h, sy0, bandY, ow, bandH, scale,
+                                frameWeight(shift), shift.motion, gatherSums!!
+                            )
                         } else {
-                            splat(input, region.width, region.height, sy0, bandY, bandH, ow, scale,
+                            splat(input ?: error("CPU scatter pixels were not decoded."), region.width, region.height, sy0, bandY, bandH, ow, scale,
                                 shift.motion, frameWeight(shift), cpuSums!!)
                         }
                         if (i in backProjectionIndices) {
                             backProjectionFrames += BackProjectionFrame(
-                                input, region.width, region.height, sy0, shift.motion, frameWeight(shift)
+                                input ?: error("Back-projection pixels were not retained."), region.width, region.height, sy0, shift.motion, frameWeight(shift)
                             )
                         }
                         region.recycle()
                     }
 
                     val base = basePixels ?: error("Could not decode reference frame region.")
-                    val integerSums = if (useGather) null else gpu?.readAccumulation() ?: cpuSums!!
-                    val floatingSums = if (useGather) gatherSums!! else null
+                    val gpuGatherSums = if (useGather && gpu != null) {
+                        try {
+                            gpu.readAccumulation()
+                        } catch (error: Throwable) {
+                            GpuDiagnosticLog.e(GPU_DIAGNOSTIC_TAG, "RUNTIME_READ_ACCUMULATION", error)
+                            throw error
+                        }
+                    } else null
+                    val integerSums = if (useFloatFusion) null else cpuSums!!
+                    val floatingSums = if (useFloatFusion) gpuGatherSums ?: gatherSums!! else null
                     val row = ByteArray(ow * 3)
                     val plane = bandPixels
-                    if (useGather) {
+                    if (useFloatFusion) {
                         val sums = floatingSums!!
                         for (p in 0 until plane) {
                             val weight = sums[3 * plane + p]
@@ -159,8 +286,8 @@ internal object TiledMultiFrameSr {
                             } else {
                                 val x = p % ow
                                 val y = p / ow
-                                val sourceX = ((x + 0.5f) / scale - 0.5f).coerceIn(0f, (w - 1).toFloat())
-                                val sourceY = ((bandY + y + 0.5f) / scale - 0.5f - baseY)
+                                val sourceX = SrPixelGeometry.outputToSourceCoordinate(x.toFloat(), scale).coerceIn(0f, (w - 1).toFloat())
+                                val sourceY = (SrPixelGeometry.outputToSourceCoordinate((bandY + y).toFloat(), scale) - baseY)
                                     .coerceIn(0f, (base.size / w - 1).toFloat())
                                 val rgb = bilinearSample(base, w, base.size / w, sourceX, sourceY)
                                 sums[p] = AdaptiveGatherReconstruction.srgbToLinearByte((rgb shr 16) and 255)
@@ -169,10 +296,11 @@ internal object TiledMultiFrameSr {
                             }
                             sums[3 * plane + p] = 1f
                         }
-                        if (backProjectionFrames.size >= 2) {
-                            progress("Back-projecting detail · 2 robust passes…")
+                        if (useGather && backProjectionFrames.size >= 2) {
+                            val refinementPasses = if (extendedBackProjection) 3 else 2
+                            progress("Back-projecting detail · ${backProjectionFrames.size} frames · $refinementPasses robust passes…")
                             RobustBackProjection.refineBand(
-                                sums, ow, bandH, bandY, scale, backProjectionFrames, 2
+                                sums, ow, bandH, bandY, scale, backProjectionFrames, refinementPasses
                             )
                         }
                     }
@@ -181,7 +309,12 @@ internal object TiledMultiFrameSr {
                         var at = 0
                         for (x in 0 until ow) {
                             val p = y * ow + x
-                            val rgb = if (useGather) {
+                            val rgb = if (referenceOnly) {
+                                val sourceX = (SrPixelGeometry.outputToSourceCoordinate(x.toFloat(), scale)).coerceIn(0f, (w - 1).toFloat())
+                                val sourceY = (SrPixelGeometry.outputToSourceCoordinate(gy.toFloat(), scale) - baseY)
+                                    .coerceIn(0f, (base.size / w - 1).toFloat())
+                                bilinearSample(base, w, base.size / w, sourceX, sourceY)
+                            } else if (useFloatFusion) {
                                 val sums = floatingSums!!
                                 val r = AdaptiveGatherReconstruction.linearToSrgbByte(sums[p])
                                 val g = AdaptiveGatherReconstruction.linearToSrgbByte(sums[plane + p])
@@ -196,8 +329,8 @@ internal object TiledMultiFrameSr {
                                     val b = ((sums[2 * plane + p].toLong() and 0xffffffffL) / wt).toInt().coerceIn(0, 255)
                                     (r shl 16) or (g shl 8) or b
                                 } else {
-                                    val sourceX = (x.toFloat() / scale).coerceIn(0f, (w - 1).toFloat())
-                                    val sourceY = (gy.toFloat() / scale - baseY).coerceIn(0f, (base.size / w - 1).toFloat())
+                                    val sourceX = SrPixelGeometry.outputToSourceCoordinate(x.toFloat(), scale).coerceIn(0f, (w - 1).toFloat())
+                                    val sourceY = (SrPixelGeometry.outputToSourceCoordinate(gy.toFloat(), scale) - baseY).coerceIn(0f, (base.size / w - 1).toFloat())
                                     bilinearSample(base, w, base.size / w, sourceX, sourceY)
                                 }
                             }
@@ -214,13 +347,50 @@ internal object TiledMultiFrameSr {
             } finally {
                 encoder.close()
             }
-            return SrSummary(ow, oh, accepted.size, frames.size, alignments.first().referenceIndex, alignments.map {
-                SrShift(it.dx, it.dy, it.score, it.accepted, it.rotationDegrees, it.scale, it.localConfidence, it.inliers)
-            }, backendName)
+            return SrSummary(
+                ow, oh, accepted.size, frames.size, alignments.first().referenceIndex,
+                alignments.map {
+                    SrShift(it.dx, it.dy, it.score, it.accepted, it.rotationDegrees, it.scale, it.localConfidence, it.inliers)
+                },
+                backendName,
+                measureSubpixelPhaseCoverage(alignments, accepted, scale),
+                scale * scale,
+                AlignmentPreview.regionalPhaseCoverage(
+                    alignments.map { it.motion }, accepted, scale
+                )
+            )
         } finally {
             handles.asReversed().forEach { runCatching { it.close() } }
             runCatching { gpu?.close() }
         }
+    }
+
+    /**
+     * Counts distinct sub-pixel sample phases represented by reliable motion
+     * nodes. This is an acquisition diagnostic, not a promise of recovered detail.
+     */
+    private fun measureSubpixelPhaseCoverage(
+        alignments: List<ShiftSet>,
+        acceptedIndices: List<Int>,
+        scale: Int
+    ): Int {
+        val covered = BooleanArray(scale * scale)
+        for (frameIndex in acceptedIndices) {
+            val grid = alignments[frameIndex].motion.toGpuGrid()
+            var index = 0
+            while (index < grid.size) {
+                val confidence = grid[index + 2]
+                if (confidence >= 0.25f) {
+                    val dxFraction = grid[index] - floor(grid[index])
+                    val dyFraction = grid[index + 1] - floor(grid[index + 1])
+                    val phaseX = floor(dxFraction * scale).toInt().coerceIn(0, scale - 1)
+                    val phaseY = floor(dyFraction * scale).toInt().coerceIn(0, scale - 1)
+                    covered[phaseY * scale + phaseX] = true
+                }
+                index += 4
+            }
+        }
+        return covered.count { it }
     }
 
     private data class ShiftSet(
@@ -237,11 +407,18 @@ internal object TiledMultiFrameSr {
     )
     private data class Preview(val gray: FloatArray, val width: Int, val height: Int, val sharpness: Float)
 
-    private fun analyse(resolver: ContentResolver, frames: List<SrFrame>, progress: (String) -> Unit): List<ShiftSet> {
+    private fun analyse(
+        resolver: ContentResolver,
+        frames: List<SrFrame>,
+        denseFlow: Boolean,
+        alignOthers: Boolean,
+        alignmentScale: Int,
+        progress: (String) -> Unit
+    ): List<ShiftSet> {
         var refIndex = 0
         var ref: Preview? = null
         frames.forEachIndexed { i, frame ->
-            val candidate = preview(resolver, frame)
+            val candidate = preview(resolver, frame, alignmentScale)
             if (ref == null || candidate.sharpness > ref!!.sharpness) {
                 ref = candidate
                 refIndex = i
@@ -257,18 +434,24 @@ internal object TiledMultiFrameSr {
                     refIndex, 0f, 0f, 1f, true,
                     SrMotionField.identity(frame.width, frame.height, reference.width, reference.height)
                 )
+            } else if (!alignOthers) {
+                ShiftSet(
+                    refIndex, 0f, 0f, 0f, false,
+                    SrMotionField.identity(frame.width, frame.height, reference.width, reference.height)
+                )
             } else {
-                val candidate = preview(resolver, frame)
+                val candidate = preview(resolver, frame, alignmentScale)
                 if (candidate.width != reference.width || candidate.height != reference.height) {
                     ShiftSet(
                         refIndex, 0f, 0f, 0f, false,
                         SrMotionField.identity(frame.width, frame.height, reference.width, reference.height)
                     )
                 } else {
-                    progress("Aligning frame " + (i + 1) + "/" + frames.size + " · ORB/RANSAC + ECC + DIS flow…")
+                    progress("Aligning frame " + (i + 1) + "/" + frames.size +
+                        if (denseFlow) " · ORB/RANSAC + ECC + DIS flow…" else " · ORB/RANSAC + ECC…")
                     val estimate = OpenCvBurstAligner.estimate(
                         reference.gray, candidate.gray, candidate.width, candidate.height,
-                        frame.width, frame.height
+                        frame.width, frame.height, denseFlow
                     )
                     val accepted = (estimate.score >= 0.10f || estimate.inliers >= 6) &&
                         estimate.rotationDegrees.isFinite() &&
@@ -287,9 +470,9 @@ internal object TiledMultiFrameSr {
         }
     }
 
-    private fun preview(resolver: ContentResolver, frame: SrFrame): Preview {
+    private fun preview(resolver: ContentResolver, frame: SrFrame, alignmentScale: Int): Preview {
         var sample = 1
-        while (max(frame.width / sample, frame.height / sample) > 320) sample *= 2
+        while (max(frame.width / sample, frame.height / sample) > 512) sample *= 2
         val decoded = resolver.openInputStream(frame.uri)!!.use {
             BitmapFactory.decodeStream(it, null, BitmapFactory.Options().apply {
                 inSampleSize = sample
@@ -303,8 +486,19 @@ internal object TiledMultiFrameSr {
             val c = pixels[n]
             ((c shr 16 and 255) * 0.299f + (c shr 8 and 255) * 0.587f + (c and 255) * 0.114f)
         }
+        // Choose the reference using the real decoded preview, not interpolation-created edges.
         val sharpness = laplacian(gray, rotated.width, rotated.height)
-        val result = Preview(gray, rotated.width, rotated.height, sharpness)
+        // This enlarged lattice is used only by ORB/ECC/DIS registration. Original-resolution
+        // decoder regions remain the only measurements passed to reconstruction/back-projection.
+        val alignmentGray = AlignmentPreview.upsampleBilinear(
+            gray, rotated.width, rotated.height, alignmentScale
+        )
+        val result = Preview(
+            alignmentGray,
+            Math.multiplyExact(rotated.width, alignmentScale),
+            Math.multiplyExact(rotated.height, alignmentScale),
+            sharpness
+        )
         rotated.recycle()
         return result
     }
@@ -405,8 +599,9 @@ internal object TiledMultiFrameSr {
                 referenceY !in 0f..(motion.sourceHeight - 1f)) continue
 
             val c = pixels[y * sw + x]
-            val px = referenceX * scale
-            val py = referenceY * scale - bandY
+            // Match the inverse pixel-centre mapping used by gather and back-projection.
+            val px = SrPixelGeometry.sourceToOutputCoordinate(referenceX, scale)
+            val py = SrPixelGeometry.sourceToOutputCoordinate(referenceY, scale) - bandY
             val ix = floor(px).toInt()
             val iy = floor(py).toInt()
             val fx = px - ix
