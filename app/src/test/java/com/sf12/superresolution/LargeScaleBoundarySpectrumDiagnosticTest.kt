@@ -94,9 +94,9 @@ class LargeScaleBoundarySpectrumDiagnosticTest {
         val normB = audit.normB
         return "$name(value=${audit.value}, valid=${audit.valid}, passed=${audit.passed}, " +
             "normA=${normA}, normAFinite=${normA?.isFinite()}, " +
-            "normABelowFloor=${normA?.let { it <= INTER_RESTART_VECTOR_NORM_FLOOR }}, " +
+            "normABelowFloor=${normA?.let { it.isFinite() && it <= INTER_RESTART_VECTOR_NORM_FLOOR }}, " +
             "normB=${normB}, normBFinite=${normB?.isFinite()}, " +
-            "normBBelowFloor=${normB?.let { it <= INTER_RESTART_VECTOR_NORM_FLOOR }})"
+            "normBBelowFloor=${normB?.let { it.isFinite() && it <= INTER_RESTART_VECTOR_NORM_FLOOR }})"
     }
     private fun axpy(y: DoubleArray, a: Double, x: DoubleArray) {
         for (i in y.indices) y[i] += a * x[i]
