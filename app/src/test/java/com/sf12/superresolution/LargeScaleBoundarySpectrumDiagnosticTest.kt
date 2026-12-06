@@ -3898,8 +3898,14 @@ private fun jcombined54(d: Combined54Check): String {
         assertTrue("C retained/discarded overlap metrics must be finite and dimensionally consistent",
             cThickRestartedGolubKahan.iterations.all { step ->
                 val overlap = step.retainedDiscardedOverlapAudit
-                listOf(overlap.left, overlap.right).all { side ->
-                    side.retainedRank == 12 && side.discardedRank >= 0 &&
+                val retainedCheckpoint = step.basisCheckpointAudits.single {
+                    it.checkpoint == "RETAINED_12_SMALLEST_RITZ_PAIRS"
+                }
+                listOf(
+                    overlap.left to retainedCheckpoint.left.postCleaningRank,
+                    overlap.right to retainedCheckpoint.right.postCleaningRank
+                ).all { (side, expectedRetainedRank) ->
+                    side.retainedRank == expectedRetainedRank && side.discardedRank >= 0 &&
                         side.crossGram.size == side.retainedRank &&
                         side.crossGram.all { it.size == side.discardedRank } &&
                         side.alignmentSingularValues.all { it.isFinite() && it >= 0.0 } &&
