@@ -558,6 +558,25 @@ private data class ModularPrimeRank(
         val rightResidualNorm: Double,
         val relativeTwoSidedResidual: Double
     )
+    private data class BasisRankAudit(
+        val originalRowCount: Int,
+        val originalColumnCount: Int,
+        val sigmaMax: Double,
+        val fixedTolerance: Double,
+        val preSingularValues: DoubleArray,
+        val postSingularValues: DoubleArray,
+        val preCleaningRank: Int,
+        val postCleaningRank: Int,
+        val rankDropCount: Int,
+        val rankCollapsedToZero: Boolean,
+        val rankIncreaseAnomaly: Boolean,
+        val preEmptyInputBasis: Boolean,
+        val postEmptyInputBasis: Boolean,
+        val preNumericalRankZeroFromSpectrum: Boolean,
+        val postNumericalRankZeroFromSpectrum: Boolean,
+        val preOrthogonalityDefectFrobenius: Double,
+        val postOrthogonalityDefectFrobenius: Double
+    )
     private data class SmallCoreSvd(
         val singularValues: DoubleArray,
         /** Row = right-space coordinate; column = singular vector. */
@@ -679,6 +698,95 @@ private data class ModularPrimeRank(
             DoubleArray(columnCount) { column -> rotations[row][order[column]] }
         }
         return SmallCoreSvd(singularValues, rightVectors, completedSweeps, converged)
+    }
+
+    private fun basisColumnMatrix(columns: List<DoubleArray>, rowCount: Int): Array<DoubleArray> {
+        require(columns.all { it.size == rowCount })
+        return Array(rowCount) { row -> DoubleArray(columns.size) { column -> columns[column][row] } }
+    }
+
+    private fun basisOrthogonalityDefectFrobenius(columns: List<DoubleArray>, rowCount: Int): Double {
+        if (columns.isEmpty()) return 0.0
+        require(columns.all { it.size == rowCount })
+        var squared = 0.0
+        for (i in columns.indices) for (j in columns.indices) {
+            val target = if (i == j) 1.0 else 0.0
+            val error = dot(columns[i], columns[j]) - target
+            squared += error * error
+        }
+        return sqrt(squared)
+    }
+
+    /**
+     * Audits raw and cleaned column bases against one tolerance derived only
+     * from the original raw dimensions and raw sigma_max. The cleaned pass
+     * deliberately reuses that exact threshold even if its column count changes.
+     */
+    private fun auditBasisPair(
+        rawColumns: List<DoubleArray>,
+        cleanedColumns: List<DoubleArray>,
+        originalRowCount: Int,
+        originalColumnCount: Int
+    ): BasisRankAudit {
+        require(originalRowCount >= 0 && originalColumnCount >= 0)
+        require(rawColumns.size == originalColumnCount) {
+            "Raw basis has ${rawColumns.size} columns; original count is $originalColumnCount"
+        }
+        require(rawColumns.all { it.size == originalRowCount })
+        require(cleanedColumns.all { it.size == originalRowCount })
+
+        fun singularValues(columns: List<DoubleArray>): DoubleArray {
+            if (columns.isEmpty() || originalRowCount == 0) return DoubleArray(0)
+            return oneSidedJacobiSvd(basisColumnMatrix(columns, originalRowCount)).singularValues
+        }
+        val preValues = singularValues(rawColumns)
+        val sigmaMax = preValues.lastOrNull() ?: 0.0
+        val fixedTolerance = Math.ulp(1.0) * max(originalRowCount, originalColumnCount) * sigmaMax
+        val postValues = singularValues(cleanedColumns)
+        val preEmpty = rawColumns.isEmpty() || preValues.isEmpty()
+        val postEmpty = cleanedColumns.isEmpty() || postValues.isEmpty()
+        val preRank = if (preEmpty) 0 else preValues.count { it > fixedTolerance }
+        val postRank = if (postEmpty) 0 else postValues.count { it > fixedTolerance }
+        val preNumericalZero = !preEmpty && preValues.none { it > fixedTolerance }
+        val postNumericalZero = !postEmpty && postValues.none { it > fixedTolerance }
+        val rankDrop = preRank - postRank
+        return BasisRankAudit(
+            originalRowCount = originalRowCount,
+            originalColumnCount = originalColumnCount,
+            sigmaMax = sigmaMax,
+            fixedTolerance = fixedTolerance,
+            preSingularValues = preValues,
+            postSingularValues = postValues,
+            preCleaningRank = preRank,
+            postCleaningRank = postRank,
+            rankDropCount = rankDrop,
+            rankCollapsedToZero = preRank > 0 && postRank == 0,
+            rankIncreaseAnomaly = rankDrop < 0,
+            preEmptyInputBasis = preEmpty,
+            postEmptyInputBasis = postEmpty,
+            preNumericalRankZeroFromSpectrum = preNumericalZero,
+            postNumericalRankZeroFromSpectrum = postNumericalZero,
+            preOrthogonalityDefectFrobenius =
+                basisOrthogonalityDefectFrobenius(rawColumns, originalRowCount),
+            postOrthogonalityDefectFrobenius =
+                basisOrthogonalityDefectFrobenius(cleanedColumns, originalRowCount)
+        )
+    }
+
+    private fun cleanedBasisByTwoPassMgs(columns: List<DoubleArray>): List<DoubleArray> {
+        if (columns.isEmpty()) return emptyList()
+        val rowCount = columns.first().size
+        require(columns.all { it.size == rowCount })
+        val cleaned = mutableListOf<DoubleArray>()
+        for (column in columns) {
+            val candidate = column.copyOf()
+            repeat(2) { for (basis in cleaned) axpy(candidate, -dot(basis, candidate), basis) }
+            val candidateNorm = norm(candidate)
+            if (candidateNorm > 0.0 && candidateNorm.isFinite()) {
+                cleaned += scale(candidate, 1.0 / candidateNorm)
+            }
+        }
+        return cleaned
     }
 
     /**
@@ -3285,6 +3393,81 @@ private fun jcombined54(d: Combined54Check): String {
         "{\"frame\":$i,\"phase\":${jnum(f.phase)},\"columns\":17,\"rows\":13,"+
             "\"dxPreview\":${jarr(f.dxPreview.map{it.toDouble()})},\"dyPreview\":${jarr(f.dyPreview.map{it.toDouble()})}}"
     }.joinToString(prefix="[",postfix="]")
+
+    @Test
+    fun `basis auditor distinguishes empty raw basis from numerical zero spectrum`() {
+        val empty = auditBasisPair(emptyList(), emptyList(), 4, 0)
+        assertTrue(empty.preEmptyInputBasis)
+        assertTrue(empty.postEmptyInputBasis)
+        assertEquals(0, empty.preCleaningRank)
+        assertEquals(0, empty.postCleaningRank)
+        assertTrue(!empty.preNumericalRankZeroFromSpectrum)
+        assertTrue(!empty.postNumericalRankZeroFromSpectrum)
+
+        val zeroColumns = listOf(DoubleArray(4), DoubleArray(4))
+        val zeroSpectrum = auditBasisPair(zeroColumns, zeroColumns, 4, 2)
+        assertTrue(!zeroSpectrum.preEmptyInputBasis)
+        assertTrue(!zeroSpectrum.postEmptyInputBasis)
+        assertTrue(zeroSpectrum.preNumericalRankZeroFromSpectrum)
+        assertTrue(zeroSpectrum.postNumericalRankZeroFromSpectrum)
+        assertEquals(0, zeroSpectrum.preCleaningRank)
+        assertEquals(0, zeroSpectrum.postCleaningRank)
+    }
+
+    @Test
+    fun `basis auditor reports positive-rank collapse after cleaning`() {
+        val raw = listOf(
+            doubleArrayOf(1.0, 0.0, 0.0, 0.0),
+            doubleArrayOf(0.0, 1e-18, 0.0, 0.0)
+        )
+        val audit = auditBasisPair(raw, emptyList(), 4, 2)
+        assertEquals(1, audit.preCleaningRank)
+        assertEquals(0, audit.postCleaningRank)
+        assertEquals(1, audit.rankDropCount)
+        assertTrue(audit.rankCollapsedToZero)
+        assertTrue(!audit.rankIncreaseAnomaly)
+        assertTrue(audit.postEmptyInputBasis)
+    }
+
+    @Test
+    fun `basis auditor reports rank increase without clamping signed drop`() {
+        val raw = listOf(
+            doubleArrayOf(1.0, 0.0, 0.0, 0.0),
+            doubleArrayOf(0.0, 1e-18, 0.0, 0.0)
+        )
+        // Deliberately adversarial: the synthetic cleaned spectrum has two
+        // singular values above the raw fixed tau, although raw rank is one.
+        val syntheticCleaned = listOf(
+            doubleArrayOf(1.0, 0.0, 0.0, 0.0),
+            doubleArrayOf(0.0, 1e-14, 0.0, 0.0)
+        )
+        val audit = auditBasisPair(raw, syntheticCleaned, 4, 2)
+        assertEquals(1, audit.preCleaningRank)
+        assertEquals(2, audit.postCleaningRank)
+        assertEquals(-1, audit.rankDropCount)
+        assertTrue(audit.rankIncreaseAnomaly)
+        assertTrue(!audit.rankCollapsedToZero)
+        assertEquals(Math.ulp(1.0) * 4.0 * 1.0, audit.fixedTolerance, 0.0)
+    }
+
+    @Test
+    fun `basis auditor reuses original dimensions and tolerance after column count changes`() {
+        val raw = listOf(
+            doubleArrayOf(1.0, 0.0, 0.0, 0.0),
+            doubleArrayOf(0.0, 1e-18, 0.0, 0.0),
+            doubleArrayOf(0.0, 0.0, 1e-18, 0.0)
+        )
+        val cleaned = listOf(doubleArrayOf(1.0, 0.0, 0.0, 0.0))
+        val audit = auditBasisPair(raw, cleaned, 4, 3)
+        assertEquals(4, audit.originalRowCount)
+        assertEquals(3, audit.originalColumnCount)
+        assertEquals(Math.ulp(1.0) * 4.0, audit.fixedTolerance, 0.0)
+        assertEquals(1, audit.preCleaningRank)
+        assertEquals(1, audit.postCleaningRank)
+        assertEquals(0, audit.rankDropCount)
+        assertTrue(audit.preOrthogonalityDefectFrobenius.isFinite())
+        assertTrue(audit.postOrthogonalityDefectFrobenius.isFinite())
+    }
 
     @Test
     fun `joint residual SVD returns null right reference for zero paired image`() {
