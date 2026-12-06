@@ -44,6 +44,7 @@ class LargeScaleBoundarySpectrumDiagnosticTest {
         const val INTER_RESTART_VECTOR_NORM_FLOOR = 1e-12
         const val INTER_RESTART_ORTHOGONALITY_TOLERANCE = 1e-10
         val RANK_FACTORS = doubleArrayOf(1e-8, 1e-9, 1e-10, 1e-11)
+        var exploratoryTelemetryJson: String? = null
     }
 
     private fun dot(a: DoubleArray, b: DoubleArray): Double {
@@ -1849,7 +1850,8 @@ private data class ModularPrimeRank(
         val json = "{\"schema\":\"sr-abc-3072-inter-restart-failure-v1\"," +
             "\"status\":\"FAILED\",\"stage\":\"inter_restart_orthogonality_invariant\"," +
             "\"failureMessage\":" + jsonDiagnosticString(failureMessage) +
-            ",\"failureContext\":{" + contextFields + "},\"invariants\":" + invariants + "}"
+            ",\"failureContext\":{" + contextFields + "},\"invariants\":" + invariants +
+            ",\"exploratoryTelemetry\":" + (exploratoryTelemetryJson ?: "null") + "}"
         report.writeText(json, Charsets.UTF_8)
         println("SR_ABC_3072_FAILURE_REPORT_PATH=${report.absolutePath}")
     }
@@ -4735,6 +4737,12 @@ private fun jcombined54(d: Combined54Check): String {
                 (step.maximumRelativeChangeFromPreviousRestart?.let { jnum(it) } ?: "null") +
                 ",\"weakestRitzPairs\":$weakest}"
         }
+        exploratoryTelemetryJson =
+            "{\"executionMode\":\"EXPLORATORY_NOT_GATE_3\"," +
+                "\"invariantFailures\":[" +
+                cThickRestartedGolubKahanExploratory.exploratoryInvariantFailures.joinToString(",") {
+                    jsonDiagnosticString(it)
+                } + "],\"restarts\":$exploratoryRestartJson}"
         println("SR_ABC_3072_EXPLORATORY_NOT_GATE_3=$exploratoryRestartJson")
         println("SR_ABC_3072_EXPLORATORY_INVARIANT_FAILURE_COUNT=" +
             cThickRestartedGolubKahanExploratory.exploratoryInvariantFailures.size)
