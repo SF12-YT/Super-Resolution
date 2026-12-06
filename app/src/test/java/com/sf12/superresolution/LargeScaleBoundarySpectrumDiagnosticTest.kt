@@ -798,7 +798,8 @@ private data class ModularPrimeRank(
                 axpy(vector, -coefficient, basisVector)
             }
         }
-        var maximumLeakage = 0.0        for (basisVector in basis) maximumLeakage = max(maximumLeakage, abs(dot(basisVector, vector)))
+        var maximumLeakage = 0.0
+        for (basisVector in basis) maximumLeakage = max(maximumLeakage, abs(dot(basisVector, vector)))
         return maximumLeakage
     }
 
@@ -1603,7 +1604,8 @@ private data class ModularPrimeRank(
                     } else {
                         Double.NaN
                     }
-                }            }
+                }
+            }
         }
 
         val leftGram = gram(leftInnovations)
@@ -2419,7 +2421,8 @@ private data class ModularPrimeRank(
                     adjointImageNorm = weakestAdjointImageNorm,
                     cosineDenominatorRatioR = weakestCosineDenominatorRatioR,
                     cosineDenominatorRatioRInvalidReason = weakestCosineDenominatorRatioRInvalidReason,
-                    rawForwardLeftResidualCosine = weakestRawForwardLeftResidualCosine,                    rawAdjointImagePreviousCorrectionCosine = weakestRawAdjointImagePreviousCorrectionCosine,
+                    rawForwardLeftResidualCosine = weakestRawForwardLeftResidualCosine,
+                    rawAdjointImagePreviousCorrectionCosine = weakestRawAdjointImagePreviousCorrectionCosine,
                     postMgsLeftResidualNorm = weakestPostMgsLeftResidualNorm,
                     postMgsAdjointImageNorm = weakestPostMgsAdjointImageNorm,
                     postMgsCosineDenominatorRatioR = weakestPostMgsCosineDenominatorRatioR,
@@ -3231,7 +3234,8 @@ private data class ModularPrimeRank(
             val ci=2.365*sqrt(variance/fine.size)
             val delta=abs(coarse.average()-mean)
             val crossing=mutableListOf<RitzInterval>()
-            for (probeIndex in probes.indices) {                for ((ritzIndex,node) in probes[probeIndex].fine.withIndex()) {
+            for (probeIndex in probes.indices) {
+                for ((ritzIndex,node) in probes[probeIndex].fine.withIndex()) {
                     val lower=node.value-node.residual
                     val upper=node.value+node.residual
                     if (lower<=threshold && upper>=threshold) {
@@ -4030,7 +4034,8 @@ private data class Combined54Check(
             projectOut(model.normal(projectedInput), thirdCumulativeLocked)
         }
         val thirdSlqProbeCount = 12
-        val thirdSlqLanczosSteps = 160        val thirdSlqProbeNodes = ArrayList<List<Node>>(thirdSlqProbeCount)
+        val thirdSlqLanczosSteps = 160
+        val thirdSlqProbeNodes = ArrayList<List<Node>>(thirdSlqProbeCount)
         var thirdSlqMaximumBasisLeakage = 0.0
         for (probeIndex in 0 until thirdSlqProbeCount) {
             val random = Random(SEED + 10000 + probeIndex)
@@ -4829,7 +4834,8 @@ private fun jcombined54(d: Combined54Check): String {
                     audit.frozenLeftInnovationColumns.size == 12 &&
                     audit.frozenLeftInnovationColumns.all { it.size == 3300 } &&
                     audit.frozenRightInnovationColumns.size == 12 &&
-                    audit.frozenRightInnovationColumns.all { it.size == N }            })
+                    audit.frozenRightInnovationColumns.all { it.size == N }
+            })
         assertTrue("C joint residual SVD must report convergence independently of dominant-mode uniqueness",
             cThickRestartedGolubKahan.iterations.all { step ->
                 val joint = step.frozenBasisInnovationAudit.jointResidualSvdReference
