@@ -3389,6 +3389,44 @@ private fun jcombined54(d: Combined54Check): String {
                     audit.maximumFrozenLeftProjectionLeakage.isFinite() &&
                     audit.maximumFrozenRightProjectionLeakage.isFinite()
             })
+        assertTrue("C frozen raw and innovation columns must preserve paired 3300x12 / 3072x12 shapes",
+            cThickRestartedGolubKahan.iterations.all { step ->
+                val audit = step.frozenBasisInnovationAudit
+                audit.columnAlignmentVerified &&
+                    audit.leftResidualRowCount == 3300 && audit.rightResidualRowCount == N &&
+                    audit.residualColumnCount == 12 && audit.retainedPairIndices == (0 until 12).toList() &&
+                    audit.leftResidualColumns.size == 12 &&
+                    audit.leftResidualColumns.all { it.size == 3300 } &&
+                    audit.rightResidualColumns.size == 12 &&
+                    audit.rightResidualColumns.all { it.size == N } &&
+                    audit.frozenLeftInnovationColumns.size == 12 &&
+                    audit.frozenLeftInnovationColumns.all { it.size == 3300 } &&
+                    audit.frozenRightInnovationColumns.size == 12 &&
+                    audit.frozenRightInnovationColumns.all { it.size == N }
+            })
+        assertTrue("C joint residual SVD must report convergence independently of dominant-mode uniqueness",
+            cThickRestartedGolubKahan.iterations.all { step ->
+                val joint = step.frozenBasisInnovationAudit.jointResidualSvdReference
+                joint.svdSweeps > 0 && joint.leadingSingularValue.isFinite() &&
+                    joint.leadingSingularValue >= 0.0 &&
+                    (joint.secondSingularValue == null || joint.secondSingularValue.isFinite()) &&
+                    (joint.leadingSingularValueGap == null || joint.leadingSingularValueGap.isFinite()) &&
+                    joint.leadingModeExplainedEnergyShare.isFinite() &&
+                    joint.uniquenessTolerance.isFinite() &&
+                    joint.leftReference.size == 3300 && joint.sharedCoefficients.size == 12 &&
+                    joint.signLockPivotIndex in 0 until 3300 &&
+                    joint.reconstructionResidualFrobenius.isFinite()
+            })
+        assertTrue("C paired right reference must be dimension-checked and norm-guarded",
+            cThickRestartedGolubKahan.iterations.all { step ->
+                val joint = step.frozenBasisInnovationAudit.jointResidualSvdReference
+                joint.pairedRightDimensionVerified &&
+                    joint.pairedRightImageNorm.isFinite() && joint.pairedRightGuardNorm.isFinite() &&
+                    if (joint.pairedRightDegenerateNorm) joint.pairedRightReference == null
+                    else joint.pairedRightReference != null &&
+                        joint.pairedRightReference.size == N &&
+                        abs(norm(joint.pairedRightReference) - 1.0) < 1e-8
+            })
         assertTrue("C frozen-basis matrices must be 12 by 12",
             cThickRestartedGolubKahan.iterations.all { step ->
                 val audit = step.frozenBasisInnovationAudit
