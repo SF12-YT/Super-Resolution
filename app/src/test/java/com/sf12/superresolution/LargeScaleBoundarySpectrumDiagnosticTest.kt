@@ -15,6 +15,7 @@ import org.junit.Test
 /** Isolated 3,072-variable A/B/C diagnostic; no production reconstruction code is changed. */
 class LargeScaleBoundarySpectrumDiagnosticTest {
     private enum class Mode { A_ZERO, B_CLAMPED, C_INTERIOR }
+    private enum class RestartInvariantFailurePolicy { STRICT, EXPLORATORY_NON_FATAL }
 
     private companion object {
         const val LR_W = 32
@@ -797,8 +798,7 @@ private data class ModularPrimeRank(
                 axpy(vector, -coefficient, basisVector)
             }
         }
-        var maximumLeakage = 0.0
-        for (basisVector in basis) maximumLeakage = max(maximumLeakage, abs(dot(basisVector, vector)))
+        var maximumLeakage = 0.0        for (basisVector in basis) maximumLeakage = max(maximumLeakage, abs(dot(basisVector, vector)))
         return maximumLeakage
     }
 
@@ -1372,7 +1372,11 @@ private data class ModularPrimeRank(
         val frozenBasisInnovationAudit: FrozenBasisInnovationAudit,
         val basisCheckpointAudits: List<BasisCheckpointAudit>,
         val retainedDiscardedOverlapAudit: RetainedDiscardedOverlapAudit,
-        val maximumRelativeChangeFromPreviousRestart: Double?
+        val maximumRelativeChangeFromPreviousRestart: Double?,
+        val actualLeftVectorsAppended: Int = 0,
+        val actualRightVectorsAppended: Int = 0,
+        val preparedLeftBasisSize: Int = 0,
+        val preparedRightBasisSize: Int = 0
     )
     private data class ThickRestartedGolubKahanDiagnostic(
         val rows: Int, val columns: Int, val startingSeed: Int,
@@ -1381,7 +1385,9 @@ private data class ModularPrimeRank(
         val maximumBasisOrthogonalityLeakage: Double, val initialCompatibleLeftVectorNorm: Double,
         val rowSpacePreservedByConstruction: Boolean, val iterations: List<ThickRestartIteration>,
         val weakestRitzPairsConverged: Boolean, val stableAcrossLastRestarts: Boolean,
-        val relativeResidualTolerance: Double, val relativeStabilityTolerance: Double
+        val relativeResidualTolerance: Double, val relativeStabilityTolerance: Double,
+        val executionMode: String = "STRICT_GATE_3",
+        val exploratoryInvariantFailures: List<String> = emptyList()
     )
     private fun projectedMeasurementCore(
         rows: List<MeasurementRow>, leftBasis: List<DoubleArray>, rightBasis: List<DoubleArray>
@@ -1597,8 +1603,7 @@ private data class ModularPrimeRank(
                     } else {
                         Double.NaN
                     }
-                }
-            }
+                }            }
         }
 
         val leftGram = gram(leftInnovations)
@@ -1856,6 +1861,17 @@ private data class ModularPrimeRank(
         rows: List<MeasurementRow>, columnCount: Int,
         initialKrylovPairs: Int = 72, restartCount: Int = 5,
         retainedPairs: Int = 12, reportedWeakPairs: Int = 8
+    ): ThickRestartedGolubKahanDiagnostic = thickRestartedGolubKahanDiagnosticCore(
+        rows, columnCount, initialKrylovPairs, restartCount, retainedPairs, reportedWeakPairs,
+        RestartInvariantFailurePolicy.STRICT
+    )
+
+    /** Shared restart implementation; policy changes only invariant throw vs telemetry. */
+    private fun thickRestartedGolubKahanDiagnosticCore(
+        rows: List<MeasurementRow>, columnCount: Int,
+        initialKrylovPairs: Int, restartCount: Int,
+        retainedPairs: Int, reportedWeakPairs: Int,
+        invariantFailurePolicy: RestartInvariantFailurePolicy
     ): ThickRestartedGolubKahanDiagnostic {
         require(rows.isNotEmpty() && columnCount > 0 && initialKrylovPairs > retainedPairs)
         require(restartCount > 0 && retainedPairs >= reportedWeakPairs && reportedWeakPairs > 0)
@@ -1896,6 +1912,7 @@ private data class ModularPrimeRank(
         var previousAcceptedRightCorrectionRestart: Int? = null
         var previousAcceptedRightCorrectionRetainedIndex: Int? = null
         var actualRestarts = 0
+        val exploratoryInvariantFailures = mutableListOf<String>()
         for (restart in 0..restartCount) {
             val basisCheckpointAudits = mutableListOf<BasisCheckpointAudit>()
             val krylovBasisAudit = basisCheckpointAudit(
@@ -1954,7 +1971,12 @@ private data class ModularPrimeRank(
             if (restart == restartCount) {
                 val finalTracking = InterRestartTracking(crossAudit.cosine, previousCorrectionAudit.dot, previousCorrectionAudit.cosine,
                     invalidScalarAudit(), invalidScalarAudit(), norm(currentRawWeakestRightResidual).takeIf { it.isFinite() }, null, null, null)
-                history += ThickRestartIteration(restart, rightBasis.size, weakest, 0, emptyList(), finalTracking, frozenAudit, basisCheckpointAudits, overlapAudit, relativeChange)
+                history += ThickRestartIteration(
+                    restart, rightBasis.size, weakest, 0, emptyList(), finalTracking,
+                    frozenAudit, basisCheckpointAudits, overlapAudit, relativeChange,
+                    preparedLeftBasisSize = leftBasis.size,
+                    preparedRightBasisSize = rightBasis.size
+                )
                 break
             }
             val restartedLeft = retained.map { it.leftVector.copyOf() }.toMutableList()
@@ -2337,7 +2359,7 @@ private data class ModularPrimeRank(
                 "successiveRightCorrectionCosine" to successiveRightAudit.cosine
             )
             val failedInvariants = invariantAudits.filter { (_, audit) -> audit.valid && audit.passed != true }
-            check(failedInvariants.isEmpty()) {
+            if (failedInvariants.isNotEmpty()) {
                 val failureMessage = "Inter-restart orthogonality invariant failure; " +
                     invariantAudits.joinToString("; ") { (name, audit) ->
                         scalarAuditDiagnostic(name, audit)
@@ -2397,8 +2419,7 @@ private data class ModularPrimeRank(
                     adjointImageNorm = weakestAdjointImageNorm,
                     cosineDenominatorRatioR = weakestCosineDenominatorRatioR,
                     cosineDenominatorRatioRInvalidReason = weakestCosineDenominatorRatioRInvalidReason,
-                    rawForwardLeftResidualCosine = weakestRawForwardLeftResidualCosine,
-                    rawAdjointImagePreviousCorrectionCosine = weakestRawAdjointImagePreviousCorrectionCosine,
+                    rawForwardLeftResidualCosine = weakestRawForwardLeftResidualCosine,                    rawAdjointImagePreviousCorrectionCosine = weakestRawAdjointImagePreviousCorrectionCosine,
                     postMgsLeftResidualNorm = weakestPostMgsLeftResidualNorm,
                     postMgsAdjointImageNorm = weakestPostMgsAdjointImageNorm,
                     postMgsCosineDenominatorRatioR = weakestPostMgsCosineDenominatorRatioR,
@@ -2451,9 +2472,19 @@ private data class ModularPrimeRank(
                             "${reportFailure.javaClass.simpleName}: ${reportFailure.message}"
                     )
                 }
-                failureMessage
+                if (invariantFailurePolicy == RestartInvariantFailurePolicy.STRICT) {
+                    throw IllegalStateException(failureMessage)
+                }
+                exploratoryInvariantFailures += failureMessage
             }
-            history += ThickRestartIteration(restart, rightBasis.size, weakest, appended, expansionTrace, tracking, frozenAudit, basisCheckpointAudits, overlapAudit, relativeChange)
+            history += ThickRestartIteration(
+                restart, rightBasis.size, weakest, appended, expansionTrace, tracking,
+                frozenAudit, basisCheckpointAudits, overlapAudit, relativeChange,
+                actualLeftVectorsAppended = restartedLeft.size - retained.size,
+                actualRightVectorsAppended = restartedRight.size - retained.size,
+                preparedLeftBasisSize = restartedLeft.size,
+                preparedRightBasisSize = restartedRight.size
+            )
             previousRawWeakestLeftResidual = currentRawWeakestLeftResidual.copyOf()
             previousAcceptedLeftCorrection = weakestLeftCorrection?.copyOf()
             previousAcceptedRightCorrection = weakestRightCorrection?.copyOf()
@@ -2479,7 +2510,10 @@ private data class ModularPrimeRank(
             rows.size, columnCount, seed, initialKrylovPairs, actualInitialPairs,
             restartCount, actualRestarts, retainedPairs, maximumLeakage, compatibleLeftNorm,
             true, history, finalPairs.all { it.relativeTwoSidedResidual <= residualTolerance },
-            stable, residualTolerance, stabilityTolerance
+            stable, residualTolerance, stabilityTolerance,
+            executionMode = if (invariantFailurePolicy == RestartInvariantFailurePolicy.STRICT)
+                "STRICT_GATE_3" else "EXPLORATORY_NOT_GATE_3",
+            exploratoryInvariantFailures = exploratoryInvariantFailures.toList()
         )
     }
 
@@ -3197,8 +3231,7 @@ private data class ModularPrimeRank(
             val ci=2.365*sqrt(variance/fine.size)
             val delta=abs(coarse.average()-mean)
             val crossing=mutableListOf<RitzInterval>()
-            for (probeIndex in probes.indices) {
-                for ((ritzIndex,node) in probes[probeIndex].fine.withIndex()) {
+            for (probeIndex in probes.indices) {                for ((ritzIndex,node) in probes[probeIndex].fine.withIndex()) {
                     val lower=node.value-node.residual
                     val upper=node.value+node.residual
                     if (lower<=threshold && upper>=threshold) {
@@ -3997,8 +4030,7 @@ private data class Combined54Check(
             projectOut(model.normal(projectedInput), thirdCumulativeLocked)
         }
         val thirdSlqProbeCount = 12
-        val thirdSlqLanczosSteps = 160
-        val thirdSlqProbeNodes = ArrayList<List<Node>>(thirdSlqProbeCount)
+        val thirdSlqLanczosSteps = 160        val thirdSlqProbeNodes = ArrayList<List<Node>>(thirdSlqProbeCount)
         var thirdSlqMaximumBasisLeakage = 0.0
         for (probeIndex in 0 until thirdSlqProbeCount) {
             val random = Random(SEED + 10000 + probeIndex)
@@ -4797,8 +4829,7 @@ private fun jcombined54(d: Combined54Check): String {
                     audit.frozenLeftInnovationColumns.size == 12 &&
                     audit.frozenLeftInnovationColumns.all { it.size == 3300 } &&
                     audit.frozenRightInnovationColumns.size == 12 &&
-                    audit.frozenRightInnovationColumns.all { it.size == N }
-            })
+                    audit.frozenRightInnovationColumns.all { it.size == N }            })
         assertTrue("C joint residual SVD must report convergence independently of dominant-mode uniqueness",
             cThickRestartedGolubKahan.iterations.all { step ->
                 val joint = step.frozenBasisInnovationAudit.jointResidualSvdReference
