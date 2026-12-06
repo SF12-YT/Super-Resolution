@@ -76,6 +76,15 @@ class LargeScaleBoundarySpectrumDiagnosticTest {
         val currentAppendedRightCorrectionNorm: Double?,
         val previousCorrectionActiveBasisProjectionFraction: Double?,
         val previousCorrectionRetainedSubspaceProjectionFraction: Double?,
+        val previousCorrectionRetainedSubspaceEnergyFraction: Double?,
+        val previousCorrectionDiscardedSubspaceNormFraction: Double?,
+        val previousCorrectionDiscardedSubspaceEnergyFraction: Double?,
+        val fallbackForwardImagePreviousCorrectionRawDot: Double?,
+        val fallbackAdjointImagePreviousCorrectionNormalizedDot: Double?,
+        val fallbackLeftResidualNormalizationScale: Double?,
+        val fallbackAdjointIdentityRescaledDot: Double?,
+        val fallbackAdjointIdentityAbsoluteError: Double?,
+        val fallbackForwardImageLeftResidualCosine: Double?,
         val currentRawRightResidualPreviousCorrectionCosine: Double?,
         val currentRightInnovationPreviousCorrectionCosine: Double?,
         val fallbackAdjointImagePreviousCorrectionCosine: Double?,
@@ -1635,6 +1644,42 @@ private data class ModularPrimeRank(
                 context.previousCorrectionRetainedSubspaceProjectionFraction
             ),
             jsonDiagnosticNumberFields(
+                "previousCorrectionRetainedSubspaceEnergyFraction",
+                context.previousCorrectionRetainedSubspaceEnergyFraction
+            ),
+            jsonDiagnosticNumberFields(
+                "previousCorrectionDiscardedSubspaceNormFraction",
+                context.previousCorrectionDiscardedSubspaceNormFraction
+            ),
+            jsonDiagnosticNumberFields(
+                "previousCorrectionDiscardedSubspaceEnergyFraction",
+                context.previousCorrectionDiscardedSubspaceEnergyFraction
+            ),
+            jsonDiagnosticNumberFields(
+                "fallbackForwardImagePreviousCorrectionRawDot",
+                context.fallbackForwardImagePreviousCorrectionRawDot
+            ),
+            jsonDiagnosticNumberFields(
+                "fallbackAdjointImagePreviousCorrectionNormalizedDot",
+                context.fallbackAdjointImagePreviousCorrectionNormalizedDot
+            ),
+            jsonDiagnosticNumberFields(
+                "fallbackLeftResidualNormalizationScale",
+                context.fallbackLeftResidualNormalizationScale
+            ),
+            jsonDiagnosticNumberFields(
+                "fallbackAdjointIdentityRescaledDot",
+                context.fallbackAdjointIdentityRescaledDot
+            ),
+            jsonDiagnosticNumberFields(
+                "fallbackAdjointIdentityAbsoluteError",
+                context.fallbackAdjointIdentityAbsoluteError
+            ),
+            jsonDiagnosticNumberFields(
+                "fallbackForwardImageLeftResidualCosine",
+                context.fallbackForwardImageLeftResidualCosine
+            ),
+            jsonDiagnosticNumberFields(
                 "currentRawRightResidualPreviousCorrectionCosine",
                 context.currentRawRightResidualPreviousCorrectionCosine
             ),
@@ -1805,6 +1850,12 @@ private data class ModularPrimeRank(
             var weakestInnovationRightResidualPreviousCorrectionCosine: Double? = null
             var weakestFallbackAdjointImagePreviousCorrectionCosine: Double? = null
             var weakestFallbackPostMgsPreviousCorrectionCosine: Double? = null
+            var weakestFallbackForwardImagePreviousCorrectionRawDot: Double? = null
+            var weakestFallbackAdjointImagePreviousCorrectionNormalizedDot: Double? = null
+            var weakestFallbackLeftResidualNormalizationScale: Double? = null
+            var weakestFallbackAdjointIdentityRescaledDot: Double? = null
+            var weakestFallbackAdjointIdentityAbsoluteError: Double? = null
+            var weakestFallbackForwardImageLeftResidualCosine: Double? = null
             var weakestFallbackAcceptedCorrectionPreviousCorrectionCosine: Double? = null
             var weakestPreviousCorrectionPairingValid: Boolean? = null
             var weakestPreviousCorrectionDimensionMatches: Boolean? = null
@@ -1874,6 +1925,20 @@ private data class ModularPrimeRank(
                     val candidateLeft = scale(rLeft, 1.0 / nl)
                     val candidateRight = sparseMeasurementAdjoint(rows, candidateLeft, columnCount)
                     if (retainedIndex == 0) {
+                        val previousCorrection = previousAcceptedRightCorrection
+                        if (previousCorrection != null && previousCorrection.size == columnCount) {
+                            val previousForwardImage = sparseMeasurementApply(rows, previousCorrection)
+                            val forwardDotRaw = dot(previousForwardImage, rLeft)
+                            val adjointDotNormalized = dot(previousCorrection, candidateRight)
+                            val adjointDotRescaled = adjointDotNormalized * nl
+                            weakestFallbackForwardImagePreviousCorrectionRawDot = forwardDotRaw
+                            weakestFallbackAdjointImagePreviousCorrectionNormalizedDot = adjointDotNormalized
+                            weakestFallbackLeftResidualNormalizationScale = 1.0 / nl
+                            weakestFallbackAdjointIdentityRescaledDot = adjointDotRescaled
+                            weakestFallbackAdjointIdentityAbsoluteError = abs(forwardDotRaw - adjointDotRescaled)
+                            weakestFallbackForwardImageLeftResidualCosine =
+                                stableDiagnosticCosine(previousForwardImage, rLeft)
+                        }
                         weakestFallbackAdjointImagePreviousCorrectionCosine =
                             stableDiagnosticCosine(previousAcceptedRightCorrection, candidateRight)
                     }
@@ -1941,6 +2006,11 @@ private data class ModularPrimeRank(
                         scalarAuditDiagnostic(name, audit)
                     }
                 val previousRightTracking = history.lastOrNull()?.interRestartTracking
+                val retainedProjectionFraction = subspaceProjectionFraction(
+                    previousAcceptedRightCorrection, retained.map { it.rightVector }
+                )
+                val retainedEnergyFraction = retainedProjectionFraction?.let { it * it }
+                val discardedEnergyFraction = retainedEnergyFraction?.let { (1.0 - it).coerceAtLeast(0.0) }
                 val failureContext = InterRestartFailureContext(
                     restart = restart,
                     previousRightCorrectionSourceSide = previousRightTracking?.rightCorrectionSourceSide,
@@ -1953,10 +2023,16 @@ private data class ModularPrimeRank(
                     currentAppendedRightCorrectionNorm = weakestRightCorrection?.let { norm(it) },
                     previousCorrectionActiveBasisProjectionFraction =
                         subspaceProjectionFraction(previousAcceptedRightCorrection, rightBasis),
-                    previousCorrectionRetainedSubspaceProjectionFraction =
-                        subspaceProjectionFraction(
-                            previousAcceptedRightCorrection, retained.map { it.rightVector }
-                        ),
+                    previousCorrectionRetainedSubspaceProjectionFraction = retainedProjectionFraction,
+                    previousCorrectionRetainedSubspaceEnergyFraction = retainedEnergyFraction,
+                    previousCorrectionDiscardedSubspaceNormFraction = discardedEnergyFraction?.let { sqrt(it) },
+                    previousCorrectionDiscardedSubspaceEnergyFraction = discardedEnergyFraction,
+                    fallbackForwardImagePreviousCorrectionRawDot = weakestFallbackForwardImagePreviousCorrectionRawDot,
+                    fallbackAdjointImagePreviousCorrectionNormalizedDot = weakestFallbackAdjointImagePreviousCorrectionNormalizedDot,
+                    fallbackLeftResidualNormalizationScale = weakestFallbackLeftResidualNormalizationScale,
+                    fallbackAdjointIdentityRescaledDot = weakestFallbackAdjointIdentityRescaledDot,
+                    fallbackAdjointIdentityAbsoluteError = weakestFallbackAdjointIdentityAbsoluteError,
+                    fallbackForwardImageLeftResidualCosine = weakestFallbackForwardImageLeftResidualCosine,
                     currentRawRightResidualPreviousCorrectionCosine =
                         weakestRawRightResidualPreviousCorrectionCosine,
                     currentRightInnovationPreviousCorrectionCosine =
