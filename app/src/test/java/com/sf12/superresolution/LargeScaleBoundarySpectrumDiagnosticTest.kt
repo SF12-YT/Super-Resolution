@@ -4964,6 +4964,37 @@ private fun jcombined54(d: Combined54Check): String {
                         pair.relativeTwoSidedResidual.isFinite()
                 }
             })
+        assertTrue("all six projections must retain frozen innovation data for exactly twelve pairs",
+            cThickRestartedGolubKahanExploratory.iterations.all { step ->
+                val frozen = step.frozenBasisInnovationAudit.pairTraces
+                frozen.size == 12 &&
+                    frozen.map { it.retainedPairIndex } == (0 until 12).toList() &&
+                    frozen.all { pair ->
+                        pair.frozenLeftInnovationFraction.isFinite() &&
+                            pair.frozenRightInnovationFraction.isFinite()
+                    }
+            })
+        assertTrue("five expansion restarts must align sequential innovation and paired-image survival by retained pair",
+            cThickRestartedGolubKahanExploratory.iterations.dropLast(1).all { step ->
+                step.correctionExpansionTrace.size == 12 &&
+                    step.correctionExpansionTrace.map { it.retainedPairIndex } == (0 until 12).toList() &&
+                    step.correctionExpansionTrace.all { trace ->
+                        trace.frozenLeftInnovationFraction.isFinite() &&
+                            trace.leftResidualInnovationFraction.isFinite() &&
+                            trace.frozenRightInnovationFraction.isFinite() &&
+                            trace.rightResidualInnovationFraction.isFinite() &&
+                            trace.attempts.all { attempt ->
+                                attempt.pairedImageNormBeforeOrthogonalization.isFinite() &&
+                                    attempt.pairedImageInnovationNormAfterOrthogonalization.isFinite() &&
+                                    attempt.pairedImageInnovationFraction.isFinite()
+                            }
+                    }
+            })
+        assertTrue("final projection must expose frozen innovations without inventing sequential expansion data",
+            cThickRestartedGolubKahanExploratory.iterations.last().let { step ->
+                step.frozenBasisInnovationAudit.pairTraces.size == 12 &&
+                    step.correctionExpansionTrace.isEmpty() && !step.expansionAttempted
+            })
         assertTrue("every candidate attempt must report signed coupling to all eight weakest Ritz pairs",
             cThickRestartedGolubKahanExploratory.iterations
                 .flatMap { step -> step.correctionExpansionTrace.flatMap { it.attempts } }
@@ -5012,6 +5043,46 @@ private fun jcombined54(d: Combined54Check): String {
                     "\"rightResidualNorm\":${jnum(pair.rightResidualNorm)}," +
                     "\"relativeTwoSidedResidual\":${jnum(pair.relativeTwoSidedResidual)}}"
             }
+            val retainedPairInnovationDiagnostics =
+                step.frozenBasisInnovationAudit.pairTraces.joinToString(
+                    prefix = "[", postfix = "]"
+                ) { frozen ->
+                    val sequential = step.correctionExpansionTrace.singleOrNull {
+                        it.retainedPairIndex == frozen.retainedPairIndex
+                    }
+                    val attempts = sequential?.attempts?.joinToString(
+                        prefix = "[", postfix = "]"
+                    ) { attempt ->
+                        "{\"sourceSide\":${jstr(attempt.sourceSide)}," +
+                            "\"pairedImageNormBeforeOrthogonalization\":" +
+                                "${jnum(attempt.pairedImageNormBeforeOrthogonalization)}," +
+                            "\"pairedImageInnovationNormAfterOrthogonalization\":" +
+                                "${jnum(attempt.pairedImageInnovationNormAfterOrthogonalization)}," +
+                            "\"pairedImageInnovationFraction\":" +
+                                "${jnum(attempt.pairedImageInnovationFraction)}," +
+                            "\"pairedBasisOrthogonalityLeakage\":" +
+                                "${jnum(attempt.pairedBasisOrthogonalityLeakage)}," +
+                            "\"accepted\":${attempt.accepted}}"
+                    } ?: "[]"
+                    "{\"retainedPairIndex\":${frozen.retainedPairIndex}," +
+                        "\"singularValueRitz\":${jnum(frozen.singularValueRitz)}," +
+                        "\"rawLeftResidualNorm\":${jnum(frozen.rawLeftResidualNorm)}," +
+                        "\"frozenLeftInnovationNorm\":${jnum(frozen.frozenLeftInnovationNorm)}," +
+                        "\"frozenLeftInnovationFraction\":${jnum(frozen.frozenLeftInnovationFraction)}," +
+                        "\"sequentialLeftInnovationNorm\":" +
+                            (sequential?.leftResidualInnovationNorm?.let { jnum(it) } ?: "null") + "," +
+                        "\"sequentialLeftInnovationFraction\":" +
+                            (sequential?.leftResidualInnovationFraction?.let { jnum(it) } ?: "null") + "," +
+                        "\"rawRightResidualNorm\":${jnum(frozen.rawRightResidualNorm)}," +
+                        "\"frozenRightInnovationNorm\":${jnum(frozen.frozenRightInnovationNorm)}," +
+                        "\"frozenRightInnovationFraction\":${jnum(frozen.frozenRightInnovationFraction)}," +
+                        "\"sequentialRightInnovationNorm\":" +
+                            (sequential?.rightResidualInnovationNorm?.let { jnum(it) } ?: "null") + "," +
+                        "\"sequentialRightInnovationFraction\":" +
+                            (sequential?.rightResidualInnovationFraction?.let { jnum(it) } ?: "null") + "," +
+                        "\"sequentialExpansionAvailable\":${sequential != null}," +
+                        "\"candidateAttempts\":$attempts}"
+                }
             val candidateCouplings = step.correctionExpansionTrace.flatMap { trace ->
                 trace.attempts.map { attempt ->
                     val auditJson = attempt.candidateRitzCoupling?.let { audit ->
@@ -5058,7 +5129,8 @@ private fun jcombined54(d: Combined54Check): String {
                 "\"maximumRelativeChangeFromPreviousRestart\":" +
                 (step.maximumRelativeChangeFromPreviousRestart?.let { jnum(it) } ?: "null") +
                 ",\"candidateToWeakestRitzCoupling\":$candidateCouplings" +
-                ",\"ritzContinuity\":" +
+                ",\"retainedPairInnovationDiagnostics\":" +
+                retainedPairInnovationDiagnostics + ",\"ritzContinuity\":" +
                 (step.ritzContinuityAudit?.let { audit ->
                     fun sideJson(side: RitzContinuitySideAudit): String {
                         val indices = side.bestMatchPreviousIndices.joinToString(prefix = "[", postfix = "]")
