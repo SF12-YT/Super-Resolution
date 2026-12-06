@@ -895,15 +895,72 @@ private data class ModularPrimeRank(
         return cleaned
     }
 
+    /** Stable Euclidean norm that does not square values at their original scale. */
+    private fun stableDiagnosticNorm(vector: DoubleArray): Double {
+        var result = 0.0
+        for (value in vector) {
+            if (!value.isFinite()) return Double.NaN
+            result = hypot(result, value)
+        }
+        return result
+    }
+
+    /**
+     * Scale-independent diagnostic cosine. Unlike vectorPairAudit, this does not
+     * apply the invariant's absolute norm floor to residual vectors.
+     */
+    private fun stableDiagnosticCosine(a: DoubleArray?, b: DoubleArray?): Double? {
+        if (a == null || b == null || a.isEmpty() || a.size != b.size) return null
+        val scaleA = a.maxOf { abs(it) }
+        val scaleB = b.maxOf { abs(it) }
+        if (!scaleA.isFinite() || !scaleB.isFinite() || scaleA == 0.0 || scaleB == 0.0) return null
+        val scaledA = DoubleArray(a.size) { a[it] / scaleA }
+        val scaledB = DoubleArray(b.size) { b[it] / scaleB }
+        val normA = stableDiagnosticNorm(scaledA)
+        val normB = stableDiagnosticNorm(scaledB)
+        if (!(normA > 0.0) || !(normB > 0.0) || !normA.isFinite() || !normB.isFinite()) return null
+        var scaledDot = 0.0
+        for (i in scaledA.indices) scaledDot += (scaledA[i] / normA) * (scaledB[i] / normB)
+        if (!scaledDot.isFinite() || abs(scaledDot) > 1.0 + 1e-9) return null
+        return scaledDot.coerceIn(-1.0, 1.0)
+    }
+
+    /**
+     * Strict two-pass MGS for projection diagnostics. A column is rejected when
+     * its post-orthogonalization norm is at most 1e-12 of its original norm.
+     */
+    private fun cleanedProjectionBasisByTwoPassMgs(columns: List<DoubleArray>): List<DoubleArray>? {
+        if (columns.isEmpty()) return emptyList()
+        val rowCount = columns.first().size
+        if (columns.any { it.size != rowCount }) return null
+        val cleaned = mutableListOf<DoubleArray>()
+        for (column in columns) {
+            val originalNorm = stableDiagnosticNorm(column)
+            if (!(originalNorm > 0.0) || !originalNorm.isFinite()) return null
+            val candidate = column.copyOf()
+            repeat(2) {
+                for (basis in cleaned) {
+                    val coefficient = dot(basis, candidate)
+                    if (!coefficient.isFinite()) return null
+                    axpy(candidate, -coefficient, basis)
+                }
+            }
+            val candidateNorm = stableDiagnosticNorm(candidate)
+            if (!candidateNorm.isFinite() || candidateNorm <= originalNorm * 1e-12) return null
+            cleaned += scale(candidate, 1.0 / candidateNorm)
+        }
+        return cleaned
+    }
+
     /** Fraction of a vector's norm captured by the span of the supplied columns. */
     private fun subspaceProjectionFraction(
         vector: DoubleArray?,
         columns: List<DoubleArray>
     ): Double? {
         if (vector == null || columns.any { it.size != vector.size }) return null
-        val vectorNorm = norm(vector)
+        val vectorNorm = stableDiagnosticNorm(vector)
         if (!vectorNorm.isFinite() || vectorNorm <= INTER_RESTART_VECTOR_NORM_FLOOR) return null
-        val orthonormalBasis = cleanedBasisByTwoPassMgs(columns)
+        val orthonormalBasis = cleanedProjectionBasisByTwoPassMgs(columns) ?: return null
         var projectedNormSquared = 0.0
         for (basisVector in orthonormalBasis) {
             val coefficient = dot(basisVector, vector)
@@ -911,7 +968,9 @@ private data class ModularPrimeRank(
             projectedNormSquared += coefficient * coefficient
         }
         if (!projectedNormSquared.isFinite()) return null
-        return (sqrt(projectedNormSquared) / vectorNorm).takeIf { it.isFinite() }
+        val fraction = sqrt(projectedNormSquared) / vectorNorm
+        if (!fraction.isFinite() || fraction < 0.0 || fraction > 1.0 + 1e-9) return null
+        return fraction.coerceAtMost(1.0)
     }
 
     private fun basisCheckpointAudit(
@@ -1724,13 +1783,13 @@ private data class ModularPrimeRank(
                 val rawRightResidualNorm = norm(rRight)
                 if (retainedIndex == 0) {
                     weakestRawRightResidualPreviousCorrectionCosine =
-                        vectorPairAudit(previousAcceptedRightCorrection, rRight, false).cosine.value
+                        stableDiagnosticCosine(previousAcceptedRightCorrection, rRight)
                 }
                 maximumLeakage = max(maximumLeakage, reorthogonalize(rLeft, restartedLeft))
                 maximumLeakage = max(maximumLeakage, reorthogonalize(rRight, restartedRight))
                 if (retainedIndex == 0) {
                     weakestInnovationRightResidualPreviousCorrectionCosine =
-                        vectorPairAudit(previousAcceptedRightCorrection, rRight, false).cosine.value
+                        stableDiagnosticCosine(previousAcceptedRightCorrection, rRight)
                 }
                 val nl = norm(rLeft)
                 val nr = norm(rRight)
@@ -4544,6 +4603,37 @@ private fun jcombined54(d: Combined54Check): String {
         assertTrue(nonFiniteDot.cosine.value == null && !nonFiniteDot.cosine.valid && nonFiniteDot.cosine.passed == null)
         assertTrue(!scalarAuditJson(nonFiniteDot.dot).contains("NaN"))
         assertTrue(!scalarAuditJson(nonFiniteDot.dot).contains("Infinity"))
+    }
+
+    @Test
+    fun stableDiagnosticCosineMeasuresResidualsBelowInvariantNormFloor() {
+        val previousCorrection = doubleArrayOf(1.0, 0.0, 0.0)
+        val tinyAlignedResidual = doubleArrayOf(5e-14, 0.0, 0.0)
+        val tinyOpposedResidual = doubleArrayOf(-5e-14, 0.0, 0.0)
+        assertEquals(1.0, stableDiagnosticCosine(previousCorrection, tinyAlignedResidual)!!, 0.0)
+        assertEquals(-1.0, stableDiagnosticCosine(previousCorrection, tinyOpposedResidual)!!, 0.0)
+        assertEquals(0.0, stableDiagnosticCosine(
+            previousCorrection, doubleArrayOf(0.0, 5e-14, 0.0)
+        )!!, 0.0)
+        assertTrue(stableDiagnosticCosine(previousCorrection, doubleArrayOf(0.0, 0.0, 0.0)) == null)
+    }
+
+    @Test
+    fun projectionMgsRejectsScaleRelativeRankDeficiencyAndBoundsFractions() {
+        val unitX = doubleArrayOf(1.0, 0.0, 0.0)
+        val unitY = doubleArrayOf(0.0, 1.0, 0.0)
+        assertTrue(cleanedProjectionBasisByTwoPassMgs(listOf(unitX, unitY))?.size == 2)
+        assertTrue(cleanedProjectionBasisByTwoPassMgs(listOf(unitX, scale(unitX, 7.0))) == null)
+        assertTrue(cleanedProjectionBasisByTwoPassMgs(
+            listOf(unitX, doubleArrayOf(1.0, 1e-13, 0.0))
+        ) == null)
+        val fullSpan = subspaceProjectionFraction(
+            doubleArrayOf(1.0, 2.0, 0.0), listOf(unitX, unitY)
+        )
+        assertTrue(fullSpan != null && fullSpan <= 1.0)
+        assertTrue(subspaceProjectionFraction(
+            doubleArrayOf(1.0, 0.0, 0.0), listOf(unitX, scale(unitX, 2.0))
+        ) == null)
     }
 
 }
