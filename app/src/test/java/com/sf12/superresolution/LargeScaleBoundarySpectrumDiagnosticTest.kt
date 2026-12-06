@@ -947,7 +947,7 @@ private data class ModularPrimeRank(
             }
             val candidateNorm = stableDiagnosticNorm(candidate)
             if (!candidateNorm.isFinite() || candidateNorm <= originalNorm * 1e-12) return null
-            cleaned += scale(candidate, 1.0 / candidateNorm)
+            cleaned += DoubleArray(candidate.size) { candidate[it] / candidateNorm }
         }
         return cleaned
     }
